@@ -22,6 +22,7 @@
     "piezo_scans_per_read": 1500,
     "ppr": 1,
     "optical_edge": "falling",
+    "poll_hardware_pulses_in_piezo": false,
     "optical_frequency_divisor": 4.0,
     "optical_average_periods": 4,
     "core_timer_frequency_hz": 40000000,

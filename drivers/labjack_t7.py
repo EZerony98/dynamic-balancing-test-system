@@ -1,6 +1,7 @@
 """Single-T7 streams with FIO3 rotor photoelectric state and pulse readings."""
 
 import time
+from collections import deque
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -12,6 +13,7 @@ from models.data import (
     HardwarePulseMeasurement,
     PiezoChunk,
 )
+from utils.optical_reference import invalid_logic_states, period_inliers, pulse_rate_hz
 
 try:
     from labjack import ljm
@@ -20,7 +22,7 @@ except ImportError:
 
 
 class LabJackT7Source(AcquisitionSource):
-    """Share one handle between a stream and DIO-EF diagnostic snapshots."""
+    """Read the optical input in-stream; keep DIO-EF for legacy acquisition."""
 
     BALANCING_NAMES = (
         "speed",
@@ -50,6 +52,8 @@ class LabJackT7Source(AcquisitionSource):
         self._pulse_last_timestamp: Dict[str, int] = {}
         self._pulse_last_change_at: Dict[str, float] = {}
         self._last_pulse_measurements: Dict[str, HardwarePulseMeasurement] = {}
+        self._stream_periods: deque = deque(maxlen=24)
+        self._reset_stream_reference()
 
     def open(self, mode: str = "balancing") -> dict:
         if ljm is None:
@@ -67,7 +71,10 @@ class LabJackT7Source(AcquisitionSource):
                 self.logical_names = [
                     "piezo_left", "piezo_right", "piezo_reference"
                 ]
-                self._active_pulse_dio = {"motor_hall": self.PULSE_DIO["motor_hall"]}
+                self._active_pulse_dio = (
+                    {"motor_hall": self.PULSE_DIO["motor_hall"]}
+                    if self.config.get("poll_hardware_pulses_in_piezo", False) else {}
+                )
                 self.scan_rate = float(self.config["piezo_scan_rate"])
                 self.scans_per_read = int(self.config["piezo_scans_per_read"])
             elif self.mode == "balancing":
@@ -84,6 +91,7 @@ class LabJackT7Source(AcquisitionSource):
                 raise ValueError("压电和转子参考通道不能映射到同一接口")
             self._pulse_last_timestamp.clear()
             self._sample_offset = 0
+            self._reset_stream_reference()
             self._pulse_last_change_at.clear()
             timestamp_clock_hz = float(
                 self.config.get("core_timer_frequency_hz", 40_000_000.0)
@@ -95,6 +103,10 @@ class LabJackT7Source(AcquisitionSource):
                 for name in self._active_pulse_dio
             }
             self._configure_interrupt_pulse_inputs()
+            if self.mode == "piezo" and not self._active_pulse_dio:
+                # A single-line read sets DIO to input. Do this once before
+                # starting the stream, not once per acquired block.
+                ljm.eReadName(self.handle, self.config["channels"]["piezo_reference"])
             self._configure_analog_inputs()
             addresses, _ = ljm.namesToAddresses(
                 len(self.channel_names), self.channel_names
@@ -267,25 +279,40 @@ class LabJackT7Source(AcquisitionSource):
                 )
         return result
 
-    def read(self) -> AcquisitionChunk:
-        if self.handle is None or not self.streaming:
-            raise RuntimeError("LabJack T7 流采集尚未启动")
-        raw, device_backlog, ljm_backlog = ljm.eStreamRead(self.handle)
-        matrix = np.asarray(raw, dtype=float).reshape(-1, len(self.logical_names))
-        dropped = int(np.count_nonzero(matrix == -9999.0))
-        columns = {
-            name: matrix[:, index]
-            for index, name in enumerate(self.logical_names)
-        }
-        common = {
-            "scan_rate": self.scan_rate,
-            "device_backlog": int(device_backlog),
-            "ljm_backlog": int(ljm_backlog),
-            "dropped_samples": dropped,
-        }
-        # Command-response pulse reads share the stream handle. In piezo mode
-        # DIO3 is additionally present in the scan list; this snapshot remains
-        # useful for display/diagnostics but is not the shaft-phase source.
+    def _reset_stream_reference(self) -> None:
+        self._stream_previous_high: Optional[bool] = None
+        self._stream_last_edge: Optional[int] = None
+        self._stream_periods.clear()
+
+    def _stream_reference_hz(self, states: np.ndarray, start_sample: int) -> float:
+        if not len(states):
+            return 0.0
+        high = states >= 0.5
+        edges = np.flatnonzero(high[:-1] & ~high[1:]) + 1
+        if self._stream_previous_high and not high[0]:
+            edges = np.r_[0, edges]
+        self._stream_previous_high = bool(high[-1])
+        timeout_samples = max(1, int(self.scan_rate * float(
+            self.config.get("pulse_stale_seconds", 0.25)
+        )))
+        for index in edges:
+            edge = start_sample + int(index)
+            if self._stream_last_edge is not None:
+                period = edge - self._stream_last_edge
+                if 0 < period <= timeout_samples:
+                    self._stream_periods.append(period)
+                else:
+                    self._stream_periods.clear()
+            self._stream_last_edge = edge
+        if (self._stream_last_edge is None or
+                start_sample + len(states) - 1 - self._stream_last_edge > timeout_samples):
+            self._stream_last_edge = None
+            self._stream_periods.clear()
+            return 0.0
+        periods = np.asarray(self._stream_periods, dtype=float)
+        return pulse_rate_hz(periods[period_inliers(periods, 0.20)], self.scan_rate)
+
+    def _ef_pulse_data(self) -> dict:
         hardware_pulses = self._read_hardware_pulses()
         raw_frequencies = {
             name: measurement.frequency_hz
@@ -294,7 +321,7 @@ class LabJackT7Source(AcquisitionSource):
         optical_divisor = max(
             1.0, float(self.config.get("optical_frequency_divisor", 1.0))
         )
-        pulse_data = {
+        return {
             "hardware_frequencies": {
                 name: (frequency / optical_divisor
                        if name == "motor_hall" else frequency)
@@ -303,24 +330,58 @@ class LabJackT7Source(AcquisitionSource):
             "hardware_raw_frequencies": raw_frequencies,
             "hardware_pulses": hardware_pulses,
         }
+
+    def read(self) -> AcquisitionChunk:
+        if self.handle is None or not self.streaming:
+            raise RuntimeError("LabJack T7 流采集尚未启动")
+        raw, device_backlog, ljm_backlog = ljm.eStreamRead(self.handle)
+        matrix = np.asarray(raw, dtype=float).reshape(-1, len(self.logical_names))
+        columns = {
+            name: matrix[:, index]
+            for index, name in enumerate(self.logical_names)
+        }
+        common = {
+            "scan_rate": self.scan_rate,
+            "device_backlog": int(device_backlog),
+            "ljm_backlog": int(ljm_backlog),
+        }
         if self.mode == "piezo":
+            states = columns["piezo_reference"]
+            bad_scans = np.any(~np.isfinite(matrix) | (matrix == -9999.0), axis=1)
+            bad_scans |= invalid_logic_states(states)
+            dropped = int(np.count_nonzero(bad_scans))
             start_sample = self._sample_offset
-            self._sample_offset += len(columns["piezo_left"])
+            self._sample_offset += len(states)
+            if self._active_pulse_dio:
+                pulse_data = self._ef_pulse_data()
+            else:
+                if dropped:
+                    # Never bridge a corrupt scan with a cached edge. Keep
+                    # the unmodified input in the recording for diagnostics.
+                    self._reset_stream_reference()
+                    frequency = 0.0
+                else:
+                    frequency = self._stream_reference_hz(states, start_sample)
+                # This is the sampled pulse rate, not the legacy EF readback.
+                pulse_data = {
+                    "hardware_frequencies": {"motor_hall": frequency},
+                    "hardware_raw_frequencies": {"motor_hall": frequency},
+                }
             return AcquisitionChunk(
                 piezo=PiezoChunk(
                     channels={"left": columns["piezo_left"],
                               "right": columns["piezo_right"]},
-                    reference_state=columns["piezo_reference"],
-                    start_sample=start_sample, **common
+                    reference_state=states,
+                    start_sample=start_sample, dropped_samples=dropped, **common
                 ),
                 **pulse_data
             )
         return AcquisitionChunk(
             balancing=BalancingChunk(
                 channels={name: columns[name] for name in self.BALANCING_NAMES},
-                **common
+                dropped_samples=int(np.count_nonzero(matrix == -9999.0)), **common
             ),
-            **pulse_data
+            **self._ef_pulse_data()
         )
 
     def close(self) -> None:
@@ -342,3 +403,4 @@ class LabJackT7Source(AcquisitionSource):
         self._pulse_last_timestamp.clear()
         self._pulse_last_change_at.clear()
         self._last_pulse_measurements.clear()
+        self._reset_stream_reference()

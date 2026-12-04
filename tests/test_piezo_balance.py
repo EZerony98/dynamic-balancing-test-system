@@ -12,6 +12,7 @@ from models.data import Metrics, PiezoChunk
 from models.piezo_balance import PiezoSettings, PiezoSpectrumAnalysis
 from models.sensors import SensorProfile, sensor_profiles_from_config
 from services.piezo_balance import DualPiezoAnalyzer
+from services.dual_plane_balance import synchronous_response
 from services.export_service import ExportService
 from services.piezo_record_service import PiezoRecordService
 
@@ -91,6 +92,14 @@ class DualPiezoAnalyzerTest(unittest.TestCase):
         )
         self.assertAlmostEqual(result.left.shaft_phase_degrees, left_phase, delta=.3)
         self.assertAlmostEqual(result.right.shaft_phase_degrees, right_phase, delta=.3)
+        self.assertAlmostEqual(
+            complex(*result.left.shaft_vector_v),
+            .02 * np.exp(1j * np.deg2rad(left_phase)), places=7,
+        )
+        self.assertAlmostEqual(
+            complex(*result.right.shaft_vector_v),
+            .03 * np.exp(1j * np.deg2rad(right_phase)), places=7,
+        )
         self.assertAlmostEqual(result.relative_phase_degrees, 75.0, delta=.3)
         self.assertIn("FIO3 下降沿为 0°", result.status)
 
@@ -111,6 +120,28 @@ class DualPiezoAnalyzerTest(unittest.TestCase):
         self.assertTrue(result.shaft_angle_synchronous)
         self.assertAlmostEqual(result.reference_hz, frequency, places=6)
         self.assertAlmostEqual(result.rpm, 7500.0, places=3)
+
+    def test_quiet_baseline_fit_needs_synchronous_tach_not_a_visible_peak(self) -> None:
+        count = self.rate * 2
+        reference = np.ones(count)
+        for edge in range(16, count, 32):
+            reference[edge:edge + 4] = 0.0
+        left = np.zeros(count)
+        right = .02 * np.cos(2 * np.pi * 125.0 * np.arange(count) / self.rate)
+        result = self.run_window(left, right, pulse_hz=125.0, reference=reference)
+        self.assertTrue(result.synchronous_fit_valid)
+        self.assertFalse(result.shaft_angle_synchronous)
+        self.assertIsNone(result.left.shaft_phase_degrees)
+        reading = synchronous_response(result, self.settings, for_trial=True)
+        self.assertEqual(reading.weak_sides, ("left",))
+        self.assertEqual(reading.voltage[0], 0)
+        self.assertGreater(reading.noise_v[0], 0)
+        self.assertAlmostEqual(abs(reading.voltage[1]), .02, delta=.001)
+        with self.assertRaisesRegex(ValueError, "左路 1X 信噪比不足"):
+            synchronous_response(result, self.settings)
+        estimate = synchronous_response(result, self.settings, for_display=True)
+        self.assertEqual(estimate.voltage, reading.voltage)
+        self.assertEqual(estimate.weak_sides, ("left",))
 
     def test_one_missing_reference_is_held_but_continuous_loss_clears_result(self) -> None:
         t = np.arange(self.rate * 2) / self.rate
@@ -138,6 +169,116 @@ class DualPiezoAnalyzerTest(unittest.TestCase):
                 start_sample=0), 150)
             self.assertFalse(result.left.valid)
             self.assertFalse(result.right.valid)
+
+    def test_fio3_placeholder_invalidates_window_before_analog_spike_repair(self) -> None:
+        count = int(self.settings.window_seconds * self.rate)
+        axis = np.arange(count)
+        reference = ((axis - 16) % 32 >= 4).astype(float)
+        wave = .02 * np.cos(2 * np.pi * 125 * axis / self.rate)
+
+        def push(start, left, right, states, dropped=0):
+            return self.analyzer.update(PiezoChunk(
+                channels={"left": left, "right": right}, scan_rate=self.rate,
+                start_sample=start, reference_state=states, dropped_samples=dropped,
+            ), 125.0)
+
+        self.assertIsNone(push(0, wave[:200], wave[:200], reference[:200]))
+        bad_reference = reference[200:400].copy()
+        bad_reference[15] = 65535
+        with_spike = wave[200:400].copy()
+        with_spike[15] = 10.118651
+        invalid = push(200, with_spike, with_spike, bad_reference, dropped=1)
+        self.assertIn("0xFFFF", invalid.status)
+        self.assertEqual(invalid.repaired_saturation_samples, 0)
+        self.assertIsNone(invalid.left.shaft_vector_v)
+        self.assertFalse(invalid.synchronous_fit_valid)
+        self.assertIsNone(push(400, wave[:-200], wave[:-200], reference[:-200]))
+        result = push(400 + count - 200, wave[-200:], wave[-200:], reference[-200:])
+        self.assertTrue(result.shaft_angle_synchronous)
+
+    def test_other_illegal_fio3_states_are_rejected_without_driver_flag(self) -> None:
+        for invalid in (-9999.0, np.nan, np.inf, -1.0, 2.0):
+            with self.subTest(invalid=invalid):
+                result = self.analyzer.update(PiezoChunk(
+                    channels={"left": np.zeros(5), "right": np.zeros(5)},
+                    reference_state=np.array([1, 0, invalid, 0, 1]),
+                    scan_rate=self.rate, start_sample=0,
+                ), 150.0)
+                self.assertIn("同步 FIO3 参考丢样或无效", result.status)
+                self.assertFalse(result.synchronous_fit_valid)
+
+    def test_sync_rpm_uses_accumulated_periods_not_discrete_median(self) -> None:
+        rate = 30_030.029296875
+        count = round(2 * rate)
+        axis = np.arange(count)
+        rpm_readings = []
+        for hz in (148.30, 148.35):
+            with self.subTest(hz=hz):
+                reference = np.ones(count)
+                edge_samples = np.ceil(0.002 * rate + np.arange(int(2 * hz)) * rate / hz).astype(int)
+                for edge in edge_samples:
+                    reference[edge:edge + 8] = 0
+                wave = .015 * np.cos(2 * np.pi * hz * (axis / rate - .002))
+                self.analyzer.reset()
+                result = self.analyzer.update(PiezoChunk(
+                    channels={"left": wave, "right": wave}, scan_rate=rate,
+                    start_sample=0, reference_state=reference,
+                ), hz)
+                self.assertTrue(result.shaft_angle_synchronous, result.status)
+                self.assertAlmostEqual(result.synchronous_reference_hz * 60, hz * 60, delta=.2)
+                self.assertEqual(result.rpm, result.synchronous_reference_hz * 60)
+                rpm_readings.append(result.rpm)
+        self.assertGreater(rpm_readings[1] - rpm_readings[0], 2.8)
+
+    def test_per_cycle_fit_rejects_false_period_and_nonsaturating_impulses(self) -> None:
+        rate, hz, first = 30_000, 150, 70
+        axis = np.arange(2 * rate)
+        period = rate // hz
+        edges = np.arange(first, len(axis) - 8, period)
+        reference = np.ones(len(axis))
+        for edge in edges:
+            reference[edge:edge + 8] = 0
+        reference[edges[90]:edges[90] + 8] = 1  # Missed turn, not a missing scan.
+        start = (first - 0.5) / rate + self.settings.reference_channel_delay_us * 1e-6
+        left = .002 * np.cos(2 * np.pi * hz * (axis / rate - start) + np.deg2rad(29))
+        right = .003 * np.cos(
+            2 * np.pi * hz * (axis / rate + self.settings.interchannel_delay_us * 1e-6 - start)
+            + np.deg2rad(114)
+        )
+        left[edges[40] + 37] += 6.5
+        right[edges[240] + 61] -= 5.25
+        result = self.analyzer.update(PiezoChunk(
+            channels={"left": left, "right": right}, scan_rate=rate,
+            start_sample=0, reference_state=reference,
+        ), hz)
+        self.assertTrue(result.synchronous_fit_valid, result.status)
+        self.assertIn("跳过 1 个畸变周期", result.status)
+        self.assertAlmostEqual(result.rpm, hz * 60, places=5)
+        self.assertEqual(result.repaired_saturation_samples, 0)
+        for side, amplitude, angle in ((result.left, .002, 29), (result.right, .003, 114)):
+            value = complex(*side.shaft_vector_v)
+            self.assertAlmostEqual(abs(value), amplitude, delta=2e-6)
+            self.assertAlmostEqual(np.angle(value, deg=True), angle, delta=.1)
+
+    def test_windows_with_too_many_rejected_cycles_have_no_sync_vector(self) -> None:
+        rate, hz = 30_000, 150
+        axis = np.arange(2 * rate)
+        edges = np.arange(70, len(axis) - 8, rate // hz)
+        reference = np.ones(len(axis))
+        for edge in edges:
+            reference[edge:edge + 8] = 0
+        right = .03 * np.cos(2 * np.pi * hz * axis / rate)
+        left = right.copy()
+        left[edges[::4] + 9] += 6
+        result = self.analyzer.update(PiezoChunk(
+            channels={"left": left, "right": right}, scan_rate=rate,
+            start_sample=0, reference_state=reference,
+        ), hz)
+        self.assertTrue(result.right.valid)  # FFT stays useful for diagnosis.
+        self.assertFalse(result.synchronous_fit_valid)
+        self.assertIsNone(result.left.shaft_vector_v)
+        self.assertIsNone(result.right.shaft_vector_v)
+        self.assertIn("干净整圈不足", result.status)
 
     def test_one_isolated_saturation_spike_is_repaired_without_erasing_window(self) -> None:
         time_axis = np.arange(self.rate * 2) / self.rate

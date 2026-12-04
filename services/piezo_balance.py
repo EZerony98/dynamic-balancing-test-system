@@ -8,6 +8,7 @@ from models.data import PiezoChunk
 from models.piezo_balance import Piezo1XResult, PiezoSettings, PiezoSideResult, SIDES
 from models.sensors import SensorProfile, sensor_profiles_from_config
 from services.spectrum import extract_target_tone
+from utils.optical_reference import invalid_logic_states, period_inliers, pulse_rate_hz
 
 
 class DualPiezoAnalyzer:
@@ -17,6 +18,9 @@ class DualPiezoAnalyzer:
     optical zero.  They are deliberately kept separate from a calibrated
     correction angle and from an unbalance value in g·mm.
     """
+
+    MIN_SYNC_CYCLES = 5
+    MAX_REJECTED_CYCLE_FRACTION = 0.20
 
     def __init__(
         self,
@@ -120,50 +124,47 @@ class DualPiezoAnalyzer:
                 accepted.append(int(edge))
         return np.asarray(accepted, dtype=int)
 
-    def _shaft_phase(
+    def _shaft_vector(
         self, samples: np.ndarray, edge_samples: np.ndarray, rate: float,
-        channel_delay_us: float, offset_degrees: float,
-    ) -> float:
-        """Fit the 1X response against angle interpolated between FIO3 edges.
+        channel_delay_us: float,
+    ) -> tuple[float, float]:
+        """Fit independent complete revolutions and reject transient phasors."""
+        periods = np.diff(edge_samples)
+        good_periods = period_inliers(periods, self.settings.synchronous_period_variation_limit)
+        # Put FIO3 edges on this channel's sample axis without closing any
+        # gaps. Each retained pair still has the original optical phase zero.
+        delay_samples = (self.settings.reference_channel_delay_us - channel_delay_us) * rate * 1e-6
+        edge_positions = edge_samples - 0.5 + delay_samples
+        vectors = []
+        for index in np.flatnonzero(good_periods):
+            start, stop = np.ceil(edge_positions[index:index + 2]).astype(int)
+            if start < 0 or stop > len(samples) or stop - start < 8:
+                continue
+            axis = np.arange(start, stop) - edge_positions[index]
+            theta = (2.0 * np.pi / periods[index]) * axis
+            design = np.column_stack((np.cos(theta), np.sin(theta), np.ones(len(axis))))
+            coefficients, _, rank, _ = np.linalg.lstsq(design, samples[start:stop], rcond=None)
+            if rank == 3 and np.isfinite(coefficients).all():
+                # Preserve the existing cos(theta + phase) convention.
+                vectors.append(complex(coefficients[0], -coefficients[1]))
+        retained = np.asarray(vectors, dtype=complex)
+        if len(retained):
+            center = complex(np.median(retained.real), np.median(retained.imag))
+            distance = np.abs(retained - center)
+            scale = 1.4826 * np.median(distance)
+            roundoff = 64 * np.finfo(float).eps * max(abs(center), 1.0)
+            retained = retained[distance <= max(3.0 * scale, roundoff)]
+        if not self._enough_sync_cycles(len(retained), len(periods)):
+            raise ValueError("同步 1X 干净整圈不足（有效 %d/%d 圈；至少 %d 圈且保留 ≥%.0f%%）" % (
+                len(retained), len(periods), self.MIN_SYNC_CYCLES,
+                100 * (1 - self.MAX_REJECTED_CYCLE_FRACTION),
+            ))
+        mean = np.mean(retained)
+        return float(mean.real), float(mean.imag)
 
-        This is tachometer/order synchronous rather than a fixed-frequency
-        extrapolation. Small speed changes therefore do not accumulate into a
-        false phase drift over the two-second analysis window.
-        """
-        edge_times = (
-            (edge_samples.astype(float) - 0.5) / rate
-            + self.settings.reference_channel_delay_us * 1e-6
-        )
-        sample_times = (
-            np.arange(len(samples), dtype=float) / rate
-            + channel_delay_us * 1e-6
-        )
-        usable = (
-            (sample_times >= edge_times[0]) &
-            (sample_times <= edge_times[-1])
-        )
-        if np.count_nonzero(usable) < 8:
-            raise ValueError("同步边沿之间的压电样本不足")
-        shaft_angle = np.interp(
-            sample_times[usable], edge_times,
-            np.arange(len(edge_times), dtype=float) * 2.0 * np.pi,
-        )
-        values = np.asarray(samples, dtype=float)[usable]
-        weights = np.hanning(len(values))
-        if not np.any(weights):
-            weights = np.ones(len(values))
-        design = np.column_stack((
-            np.cos(shaft_angle), np.sin(shaft_angle), np.ones(len(values)),
-        ))
-        weighted_design = design * np.sqrt(weights)[:, None]
-        weighted_values = values * np.sqrt(weights)
-        coefficients, _, _, _ = np.linalg.lstsq(
-            weighted_design, weighted_values, rcond=None
-        )
-        phase = float(np.rad2deg(np.arctan2(
-            -coefficients[1], coefficients[0]
-        )) % 360.0)
-        return float((self.settings.angle_direction * phase + offset_degrees) % 360.0)
+    def _enough_sync_cycles(self, kept: int, total: int) -> bool:
+        return (kept >= self.MIN_SYNC_CYCLES and
+                (total - kept) / total <= self.MAX_REJECTED_CYCLE_FRACTION)
 
     def update(self, chunk: PiezoChunk, optical_hz: float) -> Optional[Piezo1XResult]:
         if self.settings.analysis_mode != "search":
@@ -187,17 +188,19 @@ class DualPiezoAnalyzer:
         reference_state = np.asarray(chunk.reference_state, dtype=float)
         if len(reference_state) not in (0, count):
             return self._invalid("同步 FIO3 参考与压电数据长度不一致")
+        # Inspect the original logic state before generic dropped-sample and
+        # analog clipping handling, so the actual cause is visible to the user.
+        if np.any(invalid_logic_states(reference_state)):
+            if np.any(reference_state == 0xFFFF):
+                return self._invalid("同步 FIO3 检测到流坏样占位值（0xFFFF），本分析窗作废")
+            return self._invalid("同步 FIO3 参考丢样或无效，本分析窗作废")
         if self._next_sample is not None and chunk.start_sample != self._next_sample:
             self.reset()
+            self._scan_rate = rate
         self._next_sample = chunk.start_sample + count
         if (chunk.dropped_samples or any(not np.all(np.isfinite(values)) or
             np.any(values == -9999.0) for values in channels.values())):
             return self._invalid("丢样或无效数据，本分析窗作废")
-        if len(reference_state) and (
-            not np.all(np.isfinite(reference_state))
-            or np.any(reference_state == -9999.0)
-        ):
-            return self._invalid("同步 FIO3 参考丢样或无效，本分析窗作废")
         # A single EMI/contact spike near the AIN range must not erase an
         # otherwise clean two-second result. Repair only a very small number
         # of isolated samples; sustained clipping remains a hard failure.
@@ -244,9 +247,9 @@ class DualPiezoAnalyzer:
             self.settings.search_max_hz
         )
         # In synchronized mode, the state sampled in the same stream as AIN0
-        # and AIN3 is the authoritative speed/phase reference.  The old
-        # command-response DIO-EF reading is retained only as a startup and
-        # diagnostic fallback.  A normal 50 ms chunk contains several edges
+        # and AIN3 is the authoritative speed/phase reference. The driver's
+        # stream estimate also spans read boundaries (EF is optional).
+        # A normal 50 ms chunk contains several edges
         # in the intended 120-200 Hz operating band.
         synchronous_chunk_hz = 0.0
         if len(reference_state):
@@ -257,13 +260,13 @@ class DualPiezoAnalyzer:
             )
             chunk_edges = self._falling_edges(reference_state, rate, expected_hz)
             if len(chunk_edges) >= 2:
-                chunk_period_hz = rate / np.diff(chunk_edges)
-                in_range = chunk_period_hz[
-                    (chunk_period_hz >= self.settings.search_min_hz) &
-                    (chunk_period_hz <= self.settings.search_max_hz)
-                ]
-                if len(in_range):
-                    synchronous_chunk_hz = float(np.median(in_range))
+                chunk_periods = np.diff(chunk_edges)
+                valid_chunk_periods = period_inliers(
+                    chunk_periods, self.settings.synchronous_period_variation_limit,
+                )
+                chunk_hz = pulse_rate_hz(chunk_periods[valid_chunk_periods], rate)
+                if self.settings.search_min_hz <= chunk_hz <= self.settings.search_max_hz:
+                    synchronous_chunk_hz = chunk_hz
         candidate_reference_hz = (
             synchronous_chunk_hz if synchronous_chunk_hz > 0 else
             snapshot_reference_hz
@@ -298,7 +301,7 @@ class DualPiezoAnalyzer:
                 # waveform samples to a future analysis window.
                 return None
             else:
-                reason = ("FIO3 同步流与测频快照连续 %d 次均无有效转频，分析窗已作废"
+                reason = ("FIO3 连续 %d 次无有效转频，分析窗已作废"
                           if candidate_reference_hz <= 0 else
                           "FIO3 转频连续 %d 次超出 1X 搜索范围，分析窗已作废")
                 return self._invalid(reason % self._bad_reference_updates)
@@ -386,16 +389,27 @@ class DualPiezoAnalyzer:
                 synchronous_state, rate, reference_hz
             )
             if len(synchronous_edges) >= 3:
-                edge_frequencies = rate / np.diff(synchronous_edges)
-                sync_low, synchronous_reference_hz, sync_high = (
+                periods = np.diff(synchronous_edges)
+                edge_frequencies = rate / periods
+                sync_low, median_hz, sync_high = (
                     float(value) for value in np.quantile(
                         edge_frequencies, (0.1, 0.5, 0.9), method="nearest"
                     )
                 )
-                synchronous_variation = (
-                    (sync_high - sync_low) / synchronous_reference_hz
-                    if synchronous_reference_hz > 0 else float("inf")
-                )
+                synchronous_variation = (sync_high - sync_low) / median_hz
+                kept_periods = periods[period_inliers(
+                    periods, self.settings.synchronous_period_variation_limit,
+                )]
+                synchronous_reference_hz = pulse_rate_hz(kept_periods, rate)
+                enough_periods = self._enough_sync_cycles(len(kept_periods), len(periods))
+                if not enough_periods:
+                    reference_problems.append("同步 FIO3 有效整圈不足（%d/%d）" % (
+                        len(kept_periods), len(periods),
+                    ))
+                elif len(kept_periods) != len(periods):
+                    synchronous_notes.append("同步 FIO3 已跳过 %d 个畸变周期" % (
+                        len(periods) - len(kept_periods),
+                    ))
                 sync_in_range = (
                     self.settings.search_min_hz <= synchronous_reference_hz <=
                     self.settings.search_max_hz
@@ -405,7 +419,7 @@ class DualPiezoAnalyzer:
                     self.settings.synchronous_frequency_tolerance
                 )
                 synchronous_valid = (
-                    sync_in_range and
+                    enough_periods and sync_in_range and
                     synchronous_variation <=
                     self.settings.synchronous_period_variation_limit and
                     sync_matches_snapshot
@@ -526,7 +540,8 @@ class DualPiezoAnalyzer:
                         "光电锁定 1X 预览（信噪比不足）" if preview else
                         "1X 信噪比不足"),
                 amplitude_v=tone.amplitude if signal_valid or preview else 0.0,
-                snr=snr, tone=tone if signal_valid or preview else None))
+                snr=snr, tone=tone if signal_valid or preview else None,
+                noise_floor_v=noise))
         result.preview_only = any(
             getattr(result, side).preview for side in self.active_sides
         ) and not any(getattr(result, side).valid for side in self.active_sides)
@@ -534,28 +549,41 @@ class DualPiezoAnalyzer:
             difference = result.right.tone.phase_degrees - result.left.tone.phase_degrees
             difference -= 360.0 * frequency * self.settings.interchannel_delay_us * 1e-6
             result.relative_phase_degrees = float((difference + 180) % 360 - 180)
-        if synchronous_valid:
-            if result.left.valid and result.left.tone is not None:
-                result.left.shaft_phase_degrees = self._shaft_phase(
-                    samples["left"], synchronous_edges, rate, 0.0,
-                    self.settings.left_angle_offset_degrees,
+        if synchronous_valid and channels_synchronized and reference_quality_valid:
+            try:
+                vectors = {
+                    side: self._shaft_vector(samples[side], synchronous_edges, rate, delay)
+                    for side, delay in (("left", 0.0), ("right", self.settings.interchannel_delay_us))
+                    if side in self.active_sides
+                }
+            except ValueError as exc:
+                reference_problems.append(str(exc))
+            else:
+                for side, offset in (
+                    ("left", self.settings.left_angle_offset_degrees),
+                    ("right", self.settings.right_angle_offset_degrees),
+                ):
+                    if side not in vectors:
+                        continue
+                    side_result = getattr(result, side)
+                    real, imag = vectors[side]
+                    side_result.shaft_vector_v = (real, imag)
+                    if side_result.valid:
+                        phase = np.rad2deg(np.arctan2(imag, real))
+                        side_result.shaft_phase_degrees = float(
+                            (self.settings.angle_direction * phase + offset) % 360.0
+                        )
+                result.shaft_angle_synchronous = all(
+                    getattr(result, side).shaft_phase_degrees is not None
+                    for side in self.active_sides
                 )
-            if result.right.valid and result.right.tone is not None:
-                result.right.shaft_phase_degrees = self._shaft_phase(
-                    samples["right"], synchronous_edges, rate,
-                    self.settings.interchannel_delay_us,
-                    self.settings.right_angle_offset_degrees,
-                )
-            result.shaft_angle_synchronous = all(
-                getattr(result, side).shaft_phase_degrees is not None
-                for side in self.active_sides
-            )
+                result.synchronous_fit_valid = True
         if not channels_synchronized:
             reference_problems.append("左右来自 NI/LabJack 不同时钟，不输出左右相位")
             reference_problem = "；".join(reference_problems)
         if not reference_synchronized:
             reference_problems.append("NI 与 FIO3 未硬件同步，不输出转子绝对角")
-            reference_problem = "；".join(reference_problems)
+        reference_problem = "；".join(reference_problems)
         if result.preview_only:
             problems = []
             if reference_locked_fallback:

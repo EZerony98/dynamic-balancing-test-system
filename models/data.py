@@ -114,12 +114,12 @@ class HardwarePulseMeasurement:
 
 @dataclass
 class AcquisitionChunk:
-    """Stream chunk plus DIO-EF snapshots; these are not sample-aligned."""
+    """Stream chunk with measured pulse rates and optional DIO-EF snapshots."""
 
     balancing: Optional[BalancingChunk] = None
     laser: Optional[LaserChunk] = None
     piezo: Optional[PiezoChunk] = None
     hardware_frequencies: Dict[str, float] = field(default_factory=dict)
-    # Uncorrected DIO-EF readback retained for wiring/trigger diagnostics.
+    # Uncorrected EF readback, or the same measured rate for streamed FIO3.
     hardware_raw_frequencies: Dict[str, float] = field(default_factory=dict)
     hardware_pulses: Dict[str, HardwarePulseMeasurement] = field(default_factory=dict)

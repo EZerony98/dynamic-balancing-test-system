@@ -34,6 +34,15 @@ class PiezoSettings:
     angle_direction: int = 1
     left_angle_offset_degrees: float = 0.0
     right_angle_offset_degrees: float = 0.0
+    # None keeps the legacy max(3, spectrum SNR) until the operator sets
+    # a separate production synchronization threshold.
+    correction_minimum_snr: Optional[float] = None
+
+    @property
+    def effective_correction_minimum_snr(self) -> float:
+        if self.correction_minimum_snr is None:
+            return max(3.0, self.minimum_snr)
+        return self.correction_minimum_snr
 
     @classmethod
     def from_dict(cls, values: dict) -> "PiezoSettings":
@@ -71,6 +80,11 @@ class PiezoSettings:
             raise ValueError("光电跳变或异常占比门限无效")
         if not 0 < self.reference_tolerance < 1 or self.minimum_snr < 1:
             raise ValueError("参考频率容差或信噪比无效")
+        if self.correction_minimum_snr is not None and (
+            type(self.correction_minimum_snr) not in (int, float)
+            or not 1 <= self.correction_minimum_snr <= 1000
+        ):
+            raise ValueError("校正最低同步信噪比须在 1 到 1000 之间")
         if not 0 <= self.interchannel_delay_us <= 1000:
             raise ValueError("通道采样时间差无效")
         if not 0 <= self.reference_channel_delay_us <= 1000:
@@ -99,6 +113,11 @@ class PiezoSideResult:
     snr: float = 0.0
     tone: Optional[TargetToneAnalysis] = None
     shaft_phase_degrees: Optional[float] = None
+    # Peak-voltage phasor (real, imag) in cos(theta + phase) convention.
+    # Its angle increases with rotor motion and is independent of UI offsets.
+    shaft_vector_v: Optional[tuple[float, float]] = None
+    # Near-1X FFT floor, measured even when the baseline has no detectable 1X.
+    noise_floor_v: Optional[float] = None
 
 
 @dataclass
@@ -120,6 +139,9 @@ class Piezo1XResult:
     right: PiezoSideResult = field(default_factory=PiezoSideResult)
     relative_phase_degrees: Optional[float] = None
     status: str = "等待连续分析窗"
+    # Phase reference and time-aligned fitted vectors may be sound even when
+    # a response is too weak to report a production angle.
+    synchronous_fit_valid: bool = False
 
 
 @dataclass

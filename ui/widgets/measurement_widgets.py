@@ -4,15 +4,21 @@ from typing import Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
+
+
+class _PlotCanvas(pg.PlotWidget):
+    def sizeHint(self) -> QSize:
+        # Keep the default graphics view's large canvas hint from forcing
+        # scrolling, while still counting its minimum in wrapped-text layouts.
+        return self.minimumSizeHint().expandedTo(self.minimumSize())
 
 
 class PlotPanel(QFrame):
@@ -34,35 +40,26 @@ class PlotPanel(QFrame):
         self.header_layout = QHBoxLayout()
         self.header_layout.setContentsMargins(0, 0, 0, 0)
         self.header_layout.addWidget(self.title_label)
-        self.header_layout.addStretch()
+        if not with_metrics:
+            self.header_layout.addStretch()
         layout.addLayout(self.header_layout)
         self.metrics_label: Optional[QLabel] = None
-        self.metrics_detail_label: Optional[QLabel] = None
+        self._metrics_warning: Optional[bool] = None
         if with_metrics:
-            self.metrics_label = QLabel(
-                "频率 -- Hz   峰值 -- mV   峰峰值 -- mV   RMS -- mV   相位 --°   周期 -- ms"
-            )
+            layout.setContentsMargins(9, 5, 9, 5)
+            layout.setSpacing(3)
+            self.title_label.setWordWrap(True)
+            self.title_label.setStyleSheet("background: transparent;")
+            self.metrics_label = QLabel("等待有效分析窗")
+            self.metrics_label.setTextFormat(Qt.PlainText)
             self.metrics_label.setWordWrap(True)
             self.metrics_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            self.metrics_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
-            self.metrics_label.setStyleSheet(
-                "background:#eef6ff; border:1px solid #bfd8ee; "
-                "border-radius:3px; padding:5px 8px; color:#075985; "
-                "font-size:13px; font-weight:700;"
-            )
             layout.addWidget(self.metrics_label)
-            self.metrics_detail_label = QLabel()
-            self.metrics_detail_label.setWordWrap(True)
-            self.metrics_detail_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            self.metrics_detail_label.setSizePolicy(
-                QSizePolicy.Preferred, QSizePolicy.Minimum
-            )
-            self.metrics_detail_label.setStyleSheet(
-                "padding:0 6px 2px 6px; color:#475569; font-size:11px;"
-            )
-            self.metrics_detail_label.hide()
-            layout.addWidget(self.metrics_detail_label)
-        self.plot = pg.PlotWidget()
+        self.plot = _PlotCanvas()
+        if with_metrics:
+            # Leave room for the waveform itself, not just its axes.
+            self.plot.setMinimumHeight(92)
+            self.plot.getAxis("left").enableAutoSIPrefix(False)
         self.plot.setBackground("white")
         self.plot.showGrid(x=True, y=True, alpha=0.22)
         self.plot.setLabel("left", left_label)
@@ -75,6 +72,8 @@ class PlotPanel(QFrame):
         self.second_curve = None
         self.frequency_marker: Optional[pg.InfiniteLine] = None
         layout.addWidget(self.plot, 1)
+        if self.metrics_label is not None:
+            self.set_metrics(self.metrics_label.text())
 
     def set_data(self, x_values: np.ndarray, y_values: np.ndarray) -> None:
         self.curve.setData(x_values, y_values)
@@ -123,29 +122,24 @@ class PlotPanel(QFrame):
     def set_metrics(
         self, text: str, warning: bool = False, details: Optional[str] = None
     ) -> None:
-        if self.metrics_label is not None:
-            self.metrics_label.setText(text)
-            # A numeric summary normally fits on one line.  Waiting/error text
-            # has no separate details row, so keep wrapping enabled for it.
-            self.metrics_label.setWordWrap(details is None)
-            full_text = text if not details else "%s\n%s" % (text, details)
-            self.metrics_label.setToolTip(full_text)
-            self.metrics_label.setStyleSheet(
-                "background:%s; border:1px solid %s; border-radius:3px; "
-                "padding:5px 8px; color:%s; font-size:13px; font-weight:700;"
-                % (("#fff7ed", "#fdba74", "#9a3412") if warning
-                   else ("#eef6ff", "#bfd8ee", "#075985")))
-            self.metrics_label.updateGeometry()
-        if self.metrics_detail_label is not None:
-            if details:
-                self.metrics_detail_label.setText(details)
-                self.metrics_detail_label.setToolTip(details)
-                self.metrics_detail_label.show()
-            else:
-                self.metrics_detail_label.clear()
-                self.metrics_detail_label.setToolTip("")
-                self.metrics_detail_label.hide()
-            self.metrics_detail_label.updateGeometry()
+        if self.metrics_label is None:
+            return
+        self.metrics_label.setText(text)
+        # Shared synchronization diagnostics are displayed above the grid.
+        # Also keep them available here without taking space from the waveform.
+        self.metrics_label.setToolTip("%s\n%s" % (text, details) if details else text)
+        if warning == self._metrics_warning:
+            return
+        self._metrics_warning = warning
+        colors = (
+            ("#fff7ed", "#fdba74", "#9a3412") if warning
+            else ("#eef6ff", "#bfd8ee", "#075985")
+        )
+        self.metrics_label.setStyleSheet(
+            "background:%s; border:1px solid %s; border-radius:3px; "
+            "padding:2px 6px; color:%s; font-size:12px; font-weight:700;"
+            % colors
+        )
         self.curve.setPen(pg.mkPen("#b45309" if warning else self._curve_color, width=1.4))
 
 
@@ -190,6 +184,7 @@ class BalancingDataCard(QFrame):
             layout.addWidget(self.phase_label)
         self.detail_label = QLabel("等待采集")
         self.detail_label.setObjectName("detailLabel")
+        self.detail_label.setWordWrap(True)
         layout.addWidget(self.detail_label)
         self.trend: Optional[pg.PlotWidget] = None
         self.curve = None

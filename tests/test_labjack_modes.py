@@ -41,26 +41,66 @@ class LabJackModesTest(unittest.TestCase):
         self.ljm.eStreamStart.assert_called_once_with(
             123, 1500, 3, [0, 6, 2003], 30_000.0
         )
-        self.assertEqual(self._enabled_inputs(), {"DIO3_EF_ENABLE"})
-        self.ljm.eWriteName.assert_any_call(123, "DIO3_EF_CONFIG_A", 2)
-        self.ljm.eWriteName.assert_any_call(123, "DIO3_EF_CONFIG_B", 4)
-        self.ljm.eStreamRead.return_value = (np.arange(4500), 2, 3)
-        self.ljm.eReadNames.return_value = [1.0 / 600, 100]
-        chunk = self.source.read()
-        self.ljm.eReadNames.assert_called_once_with(
-            123, 2, ["DIO3_EF_READ_A_F", "DIO3_EF_READ_B"]
+        self.assertEqual(self._enabled_inputs(), set())
+        self.ljm.eReadName.assert_called_once_with(123, "DIO3")
+        axis = np.arange(1500)
+        states = (axis % 200 >= 10).astype(float)
+        self.ljm.eStreamRead.return_value = (
+            np.column_stack((axis / 1000, -axis / 1000, states)).ravel(), 2, 3
         )
+        chunk = self.source.read()
+        self.ljm.eReadNames.assert_not_called()
         self.assertIsNone(chunk.balancing)
         self.assertIsNone(chunk.laser)
-        np.testing.assert_array_equal(chunk.piezo.channels["left"], np.arange(0, 4500, 3))
-        np.testing.assert_array_equal(chunk.piezo.channels["right"], np.arange(1, 4500, 3))
-        np.testing.assert_array_equal(chunk.piezo.reference_state, np.arange(2, 4500, 3))
+        np.testing.assert_array_equal(chunk.piezo.channels["left"], axis / 1000)
+        np.testing.assert_array_equal(chunk.piezo.channels["right"], -axis / 1000)
+        np.testing.assert_array_equal(chunk.piezo.reference_state, states)
         self.assertEqual(chunk.piezo.scan_rate, 30_000.0)
         self.assertEqual((chunk.piezo.device_backlog, chunk.piezo.ljm_backlog), (2, 3))
         self.assertEqual(chunk.hardware_frequencies, {"motor_hall": 150.0})
-        self.assertEqual(chunk.hardware_raw_frequencies, {"motor_hall": 600.0})
-        self.assertEqual(chunk.hardware_pulses["motor_hall"].frequency_hz, 600.0)
-        self.assertEqual(chunk.hardware_pulses["motor_hall"].edge_timestamp_ticks, 100)
+        self.assertEqual(chunk.hardware_raw_frequencies, {"motor_hall": 150.0})
+        self.assertEqual(chunk.hardware_pulses, {})
+
+    def test_falling_edges_at_chunk_boundary_and_timeout_use_sample_clock(self) -> None:
+        self.source.open("piezo")
+        chunk_size = 50
+        axis = np.arange(350)
+        states = ((axis + 100) % 200 >= 8).astype(float)
+        rows = np.column_stack((np.zeros(len(axis)), np.zeros(len(axis)), states))
+        for start in range(0, len(axis), chunk_size):
+            self.ljm.eStreamRead.return_value = (
+                rows[start:start + chunk_size].ravel(), 0, 0,
+            )
+            chunk = self.source.read()
+            self.assertEqual(chunk.piezo.start_sample, start)
+            self.assertEqual(chunk.hardware_frequencies["motor_hall"], 150.0 if start == 300 else 0.0)
+        self.ljm.eStreamRead.return_value = (np.ones(3 * 8000), 0, 0)
+        self.assertEqual(self.source.read().hardware_frequencies["motor_hall"], 0.0)
+        self.ljm.eReadNames.assert_not_called()
+
+    def test_invalid_logic_counts_bad_scans_and_breaks_edge_history(self) -> None:
+        self.source.open("piezo")
+        clean = np.zeros((1500, 3))
+        clean[:, 2] = np.arange(1500) % 200 >= 10
+        self.ljm.eStreamRead.return_value = (clean.ravel(), 0, 0)
+        self.assertEqual(self.source.read().hardware_frequencies["motor_hall"], 150.0)
+
+        bad = clean.copy()
+        bad[10] = (10.118651, 10.118651, 65535)
+        bad[20] = (-9999.0, -9999.0, -9999.0)
+        for index, value in enumerate((np.nan, np.inf, -1, 2), start=21):
+            bad[index, 2] = value
+        self.ljm.eStreamRead.return_value = (bad.ravel(), 0, 0)
+        chunk = self.source.read()
+        self.assertEqual(chunk.piezo.dropped_samples, 6)
+        self.assertEqual(chunk.piezo.reference_state[10], 65535)
+        self.assertEqual(chunk.hardware_frequencies["motor_hall"], 0.0)
+
+        one_pulse = np.ones((1500, 3))
+        one_pulse[100:110, 2] = 0
+        self.ljm.eStreamRead.return_value = (one_pulse.ravel(), 0, 0)
+        self.assertEqual(self.source.read().hardware_frequencies["motor_hall"], 0.0)
+        self.ljm.eReadNames.assert_not_called()
 
     def test_balancing_keeps_five_stream_inputs_and_all_pulse_readings(self) -> None:
         self.source.open("balancing")
@@ -83,6 +123,7 @@ class LabJackModesTest(unittest.TestCase):
         self.assertEqual(chunk.hardware_frequencies["speed"], 150.0)
 
     def test_mode_switch_clears_cached_hall_and_restores_pulse_inputs(self) -> None:
+        self.source.config["poll_hardware_pulses_in_piezo"] = True
         for mode in ("balancing", "piezo", "balancing"):
             self.ljm.reset_mock()
             self.source.open(mode)
@@ -104,13 +145,20 @@ class LabJackModesTest(unittest.TestCase):
             self.ljm.close.assert_called_once_with(123)
             self.assertFalse(self.source._active_pulse_dio)
 
-    def test_missing_or_stale_reference_does_not_interrupt_piezo(self) -> None:
+    def test_optional_ef_piezo_diagnostics_preserve_divisor_and_stale_behavior(self) -> None:
+        self.source.config["poll_hardware_pulses_in_piezo"] = True
         self.source.open("piezo")
+        self.assertEqual(self._enabled_inputs(), {"DIO3_EF_ENABLE"})
+        self.ljm.eWriteName.assert_any_call(123, "DIO3_EF_CONFIG_A", 2)
+        self.ljm.eWriteName.assert_any_call(123, "DIO3_EF_CONFIG_B", 4)
         self.ljm.eStreamRead.return_value = (np.ones(4500), 0, 0)
         self.ljm.eReadNames.return_value = [1.0 / 600, 100]
         with patch("drivers.labjack_t7.time.monotonic") as now:
             now.return_value = 10.0
             self.assertEqual(self.source.read().hardware_frequencies["motor_hall"], 150)
+            self.ljm.eReadNames.assert_called_once_with(
+                123, 2, ["DIO3_EF_READ_A_F", "DIO3_EF_READ_B"]
+            )
             # Bounded cached result during a short command-response failure.
             self.ljm.eReadNames.side_effect = RuntimeError("read failed")
             now.return_value = 10.1

@@ -19,7 +19,7 @@
        <property name="leftMargin"><number>18</number></property><property name="topMargin"><number>8</number></property>
        <property name="rightMargin"><number>18</number></property><property name="bottomMargin"><number>8</number></property>
        <property name="spacing"><number>12</number></property>
-       <item><widget class="QLabel" name="brandLogoLabel"><property name="minimumSize"><size><width>92</width><height>44</height></size></property><property name="maximumSize"><size><width>120</width><height>54</height></size></property><property name="scaledContents"><bool>true</bool></property><property name="text"><string/></property></widget></item>
+       <item><widget class="QLabel" name="brandLogoLabel"><property name="minimumSize"><size><width>140</width><height>44</height></size></property><property name="maximumSize"><size><width>160</width><height>60</height></size></property><property name="scaledContents"><bool>false</bool></property><property name="alignment"><set>Qt::AlignCenter</set></property><property name="text"><string/></property></widget></item>
        <item><layout class="QVBoxLayout" name="brandTextLayout"><property name="spacing"><number>0</number></property>
         <item><widget class="QLabel" name="titleLabel"><property name="text"><string>动平衡测试系统</string></property></widget></item>
         <item><widget class="QLabel" name="subtitleLabel"><property name="text"><string>Dynamic balancing test system</string></property></widget></item>
@@ -38,7 +38,7 @@
       <item>
        <widget class="QFrame" name="navigationFrame">
         <property name="minimumSize"><size><width>190</width><height>0</height></size></property>
-        <property name="maximumSize"><size><width>230</width><height>16777215</height></size></property>
+        <property name="maximumSize"><size><width>190</width><height>16777215</height></size></property>
         <layout class="QVBoxLayout" name="navigationLayout">
          <property name="leftMargin"><number>12</number></property><property name="topMargin"><number>16</number></property>
          <property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>16</number></property>
@@ -50,56 +50,61 @@
       </item>
       <item>
        <widget class="QStackedWidget" name="contentStack">
-        <widget class="QWidget" name="measurementPage">
-         <layout class="QVBoxLayout" name="measurementPageLayout">
-          <property name="leftMargin"><number>12</number></property><property name="topMargin"><number>10</number></property>
-          <property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>8</number></property>
-          <property name="spacing"><number>8</number></property>
-          <item>
-           <widget class="QFrame" name="laserHeaderFrame">
-            <property name="frameShape"><enum>QFrame::StyledPanel</enum></property>
-            <layout class="QHBoxLayout" name="laserHeaderLayout">
-             <property name="leftMargin"><number>12</number></property><property name="topMargin"><number>7</number></property>
-             <property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>7</number></property><property name="spacing"><number>8</number></property>
-             <item><widget class="QLabel" name="laserSectionLabel"><property name="text"><string>左右压电实时测量与频谱诊断</string></property></widget></item>
-             <item><widget class="QLabel" name="productIdLabel"><property name="text"><string>工件编号</string></property></widget></item>
-             <item><widget class="QLineEdit" name="productIdEdit"><property name="minimumSize"><size><width>150</width><height>0</height></size></property><property name="maximumSize"><size><width>240</width><height>16777215</height></size></property><property name="placeholderText"><string>扫码或输入，可留空</string></property></widget></item>
-             <item><widget class="QLabel" name="measurementTemplateLabel"><property name="text"><string>测量模板</string></property></widget></item>
-             <item><widget class="QComboBox" name="measurementTemplateComboBox"><property name="minimumSize"><size><width>130</width><height>0</height></size></property><property name="maximumSize"><size><width>190</width><height>16777215</height></size></property></widget></item>
-             <item><layout class="QHBoxLayout" name="analysisModeLayout"><property name="spacing"><number>0</number></property></layout></item>
-             <item><widget class="QLabel" name="targetFrequencyLabel"><property name="text"><string>观察频率</string></property></widget></item>
-             <item><widget class="QDoubleSpinBox" name="targetFrequencySpinBox"><property name="decimals"><number>2</number></property><property name="minimum"><double>0.010000000000000</double></property><property name="maximum"><double>50000.000000000000000</double></property><property name="singleStep"><double>1.000000000000000</double></property><property name="value"><double>154.000000000000000</double></property><property name="suffix"><string> Hz</string></property></widget></item>
-             <item><spacer name="laserHeaderSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>20</height></size></property></spacer></item>
-             <item><widget class="QPushButton" name="startButton"><property name="visible"><bool>false</bool></property><property name="text"><string>兼容采集</string></property></widget></item>
-             <item><widget class="QPushButton" name="spectrumButton"><property name="text"><string>开始测量  F3</string></property></widget></item>
-             <item><widget class="QPushButton" name="stopButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>停止  Del</string></property></widget></item>
-             <item><widget class="QPushButton" name="spectrumRecordButton"><property name="enabled"><bool>false</bool></property><property name="checkable"><bool>false</bool></property><property name="text"><string>保存 2.0 秒数据</string></property></widget></item>
-             <item><widget class="QPushButton" name="exportButton"><property name="text"><string>导出当前数据</string></property></widget></item>
-            </layout>
-           </widget>
-          </item>
-          <item>
-           <widget class="QFrame" name="workflowFrame"><property name="frameShape"><enum>QFrame::StyledPanel</enum></property>
-            <layout class="QHBoxLayout" name="workflowLayout"><property name="leftMargin"><number>12</number></property><property name="topMargin"><number>5</number></property><property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>5</number></property>
-             <item><widget class="QLabel" name="workflowTitleLabel"><property name="text"><string>测量流程</string></property></widget></item>
-             <item><widget class="QLabel" name="workflowStepsLabel"><property name="text"><string>1 输入编号  →  2 等待稳速  →  3 同步分析  →  4 确认结果  →  5 记录 / 导出</string></property></widget></item>
-             <item><spacer name="workflowSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>30</width><height>20</height></size></property></spacer></item>
-             <item><widget class="QLabel" name="workflowStatusLabel"><property name="text"><string>待机</string></property></widget></item>
-            </layout>
-           </widget>
-          </item>
-          <item>
-           <widget class="QFrame" name="summaryFrame"><property name="frameShape"><enum>QFrame::StyledPanel</enum></property>
-            <layout class="QHBoxLayout" name="summaryLayout"><property name="leftMargin"><number>12</number></property><property name="topMargin"><number>5</number></property><property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>5</number></property>
-             <item><widget class="QLabel" name="balancingSectionLabel"><property name="text"><string>实时测量结果</string></property></widget></item>
-             <item><widget class="QLabel" name="laserMetricsLabel"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>转速 -- RPM | 左 1X -- mV | 右 1X -- mV | 相位 --°</string></property></widget></item>
-            </layout>
-           </widget>
-          </item>
-          <item><layout class="QHBoxLayout" name="balancingCardsLayout"><property name="spacing"><number>8</number></property></layout></item>
-          <item><layout class="QVBoxLayout" name="balancePanelLayout"><property name="spacing"><number>0</number></property></layout></item>
-          <item><layout class="QGridLayout" name="laserPlotsLayout"><property name="horizontalSpacing"><number>10</number></property><property name="verticalSpacing"><number>8</number></property></layout></item>
-         </layout>
+        <widget class="QScrollArea" name="spectrumPage">
+         <property name="frameShape"><enum>QFrame::NoFrame</enum></property>
+         <property name="widgetResizable"><bool>true</bool></property>
+         <widget class="QWidget" name="measurementPage">
+          <layout class="QVBoxLayout" name="measurementPageLayout">
+           <property name="sizeConstraint"><enum>QLayout::SetMinAndMaxSize</enum></property>
+           <property name="leftMargin"><number>12</number></property><property name="topMargin"><number>10</number></property>
+           <property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>8</number></property>
+           <property name="spacing"><number>8</number></property>
+           <item>
+            <widget class="QFrame" name="laserHeaderFrame">
+             <property name="frameShape"><enum>QFrame::StyledPanel</enum></property>
+             <layout class="QHBoxLayout" name="laserHeaderLayout">
+              <property name="leftMargin"><number>12</number></property><property name="topMargin"><number>7</number></property>
+              <property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>7</number></property><property name="spacing"><number>8</number></property>
+              <item><widget class="QLabel" name="laserSectionLabel"><property name="text"><string>左右压电实时测量与频谱诊断</string></property></widget></item>
+              <item><widget class="QLabel" name="productIdLabel"><property name="text"><string>工件编号</string></property></widget></item>
+              <item><widget class="QLineEdit" name="productIdEdit"><property name="minimumSize"><size><width>150</width><height>0</height></size></property><property name="maximumSize"><size><width>240</width><height>16777215</height></size></property><property name="placeholderText"><string>扫码或输入，可留空</string></property></widget></item>
+              <item><widget class="QLabel" name="measurementTemplateLabel"><property name="text"><string>测量模板</string></property></widget></item>
+              <item><widget class="QComboBox" name="measurementTemplateComboBox"><property name="minimumSize"><size><width>130</width><height>0</height></size></property><property name="maximumSize"><size><width>190</width><height>16777215</height></size></property></widget></item>
+              <item><layout class="QHBoxLayout" name="analysisModeLayout"><property name="spacing"><number>0</number></property></layout></item>
+              <item><widget class="QLabel" name="targetFrequencyLabel"><property name="text"><string>观察频率</string></property></widget></item>
+              <item><widget class="QDoubleSpinBox" name="targetFrequencySpinBox"><property name="decimals"><number>2</number></property><property name="minimum"><double>0.010000000000000</double></property><property name="maximum"><double>50000.000000000000000</double></property><property name="singleStep"><double>1.000000000000000</double></property><property name="value"><double>154.000000000000000</double></property><property name="suffix"><string> Hz</string></property></widget></item>
+              <item><spacer name="laserHeaderSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>20</height></size></property></spacer></item>
+              <item><widget class="QPushButton" name="startButton"><property name="visible"><bool>false</bool></property><property name="text"><string>兼容采集</string></property></widget></item>
+              <item><widget class="QPushButton" name="spectrumButton"><property name="text"><string>开始测量  F3</string></property></widget></item>
+              <item><widget class="QPushButton" name="stopButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>停止  Del</string></property></widget></item>
+              <item><widget class="QPushButton" name="spectrumRecordButton"><property name="enabled"><bool>false</bool></property><property name="checkable"><bool>false</bool></property><property name="text"><string>保存 2.0 秒数据</string></property></widget></item>
+              <item><widget class="QPushButton" name="exportButton"><property name="text"><string>导出当前数据</string></property></widget></item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <widget class="QFrame" name="workflowFrame"><property name="frameShape"><enum>QFrame::StyledPanel</enum></property>
+             <layout class="QHBoxLayout" name="workflowLayout"><property name="leftMargin"><number>12</number></property><property name="topMargin"><number>5</number></property><property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>5</number></property>
+              <item><widget class="QLabel" name="workflowTitleLabel"><property name="text"><string>测量流程</string></property></widget></item>
+              <item><widget class="QLabel" name="workflowStepsLabel"><property name="text"><string>1 输入编号  →  2 等待稳速  →  3 同步分析  →  4 确认结果  →  5 记录 / 导出</string></property></widget></item>
+              <item><spacer name="workflowSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>30</width><height>20</height></size></property></spacer></item>
+              <item><widget class="QLabel" name="workflowStatusLabel"><property name="text"><string>待机</string></property></widget></item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <widget class="QFrame" name="summaryFrame"><property name="frameShape"><enum>QFrame::StyledPanel</enum></property>
+             <layout class="QHBoxLayout" name="summaryLayout"><property name="leftMargin"><number>12</number></property><property name="topMargin"><number>5</number></property><property name="rightMargin"><number>12</number></property><property name="bottomMargin"><number>5</number></property>
+              <item><widget class="QLabel" name="balancingSectionLabel"><property name="text"><string>实时测量结果</string></property></widget></item>
+              <item><widget class="QLabel" name="laserMetricsLabel"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>转速 -- RPM | 左 1X -- mV | 右 1X -- mV | 相位 --°</string></property></widget></item>
+             </layout>
+            </widget>
+           </item>
+           <item><layout class="QHBoxLayout" name="balancingCardsLayout"><property name="spacing"><number>8</number></property></layout></item>
+           <item><layout class="QVBoxLayout" name="balancePanelLayout"><property name="spacing"><number>0</number></property></layout></item>
+           <item><layout class="QGridLayout" name="laserPlotsLayout"><property name="horizontalSpacing"><number>10</number></property><property name="verticalSpacing"><number>8</number></property></layout></item>
+          </layout>
+         </widget>
         </widget>
        </widget>
       </item>

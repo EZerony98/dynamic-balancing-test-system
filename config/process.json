@@ -20,7 +20,7 @@
     "analysis_mode": "search",
     "ppr": 1,
     "search_min_hz": 120.0,
-    "search_max_hz": 200.0,
+    "search_max_hz": 300.0,
     "window_seconds": 2.0,
     "rpm_variation_limit": 0.05,
     "max_bad_reference_updates": 3,
@@ -28,7 +28,7 @@
     "reference_change_confirm_updates": 3,
     "max_reference_held_fraction": 0.1,
     "reference_tolerance": 0.15,
-    "minimum_snr": 5.0,
+    "minimum_snr": 1.0,
     "interchannel_delay_us": 8.0,
     "reference_channel_delay_us": 16.0,
     "synchronous_frequency_tolerance": 0.05,
@@ -38,6 +38,10 @@
     "angle_direction": 1,
     "left_angle_offset_degrees": 0.0,
     "right_angle_offset_degrees": 0.0
+  },
+  "dual_plane_limits": {
+    "production_speed_tolerance": 0.05,
+    "trial_speed_tolerance": 0.02
   },
   "sensors": {
     "left": {

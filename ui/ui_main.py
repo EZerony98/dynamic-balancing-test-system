@@ -16,10 +16,10 @@ from PySide6.QtGui import (QBrush, QColor, QConicalGradient, QCursor,
     QImage, QKeySequence, QLinearGradient, QPainter,
     QPalette, QPixmap, QRadialGradient, QTransform)
 from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFrame,
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QPushButton,
-    QSizePolicy, QSpacerItem, QStackedWidget, QStatusBar,
-    QVBoxLayout, QWidget)
+    QGridLayout, QHBoxLayout, QLabel, QLayout,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QPushButton, QScrollArea, QSizePolicy, QSpacerItem,
+    QStackedWidget, QStatusBar, QVBoxLayout, QWidget)
 
 class Ui_MainWindow(object):
     def setupUi(self, MainWindow):
@@ -44,9 +44,10 @@ class Ui_MainWindow(object):
         self.topLayout.setContentsMargins(18, 8, 18, 8)
         self.brandLogoLabel = QLabel(self.topFrame)
         self.brandLogoLabel.setObjectName(u"brandLogoLabel")
-        self.brandLogoLabel.setMinimumSize(QSize(92, 44))
-        self.brandLogoLabel.setMaximumSize(QSize(120, 54))
-        self.brandLogoLabel.setScaledContents(True)
+        self.brandLogoLabel.setMinimumSize(QSize(140, 44))
+        self.brandLogoLabel.setMaximumSize(QSize(160, 60))
+        self.brandLogoLabel.setScaledContents(False)
+        self.brandLogoLabel.setAlignment(Qt.AlignCenter)
 
         self.topLayout.addWidget(self.brandLogoLabel)
 
@@ -97,7 +98,7 @@ class Ui_MainWindow(object):
         self.navigationFrame = QFrame(self.centralwidget)
         self.navigationFrame.setObjectName(u"navigationFrame")
         self.navigationFrame.setMinimumSize(QSize(190, 0))
-        self.navigationFrame.setMaximumSize(QSize(230, 16777215))
+        self.navigationFrame.setMaximumSize(QSize(190, 16777215))
         self.navigationLayout = QVBoxLayout(self.navigationFrame)
         self.navigationLayout.setObjectName(u"navigationLayout")
         self.navigationLayout.setContentsMargins(12, 16, 12, 16)
@@ -124,11 +125,16 @@ class Ui_MainWindow(object):
 
         self.contentStack = QStackedWidget(self.centralwidget)
         self.contentStack.setObjectName(u"contentStack")
+        self.spectrumPage = QScrollArea()
+        self.spectrumPage.setObjectName(u"spectrumPage")
+        self.spectrumPage.setFrameShape(QFrame.NoFrame)
+        self.spectrumPage.setWidgetResizable(True)
         self.measurementPage = QWidget()
         self.measurementPage.setObjectName(u"measurementPage")
         self.measurementPageLayout = QVBoxLayout(self.measurementPage)
         self.measurementPageLayout.setSpacing(8)
         self.measurementPageLayout.setObjectName(u"measurementPageLayout")
+        self.measurementPageLayout.setSizeConstraint(QLayout.SetMinAndMaxSize)
         self.measurementPageLayout.setContentsMargins(12, 10, 12, 8)
         self.laserHeaderFrame = QFrame(self.measurementPage)
         self.laserHeaderFrame.setObjectName(u"laserHeaderFrame")
@@ -290,7 +296,8 @@ class Ui_MainWindow(object):
 
         self.measurementPageLayout.addLayout(self.laserPlotsLayout)
 
-        self.contentStack.addWidget(self.measurementPage)
+        self.spectrumPage.setWidget(self.measurementPage)
+        self.contentStack.addWidget(self.spectrumPage)
 
         self.bodyLayout.addWidget(self.contentStack)
 

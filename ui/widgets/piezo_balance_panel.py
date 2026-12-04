@@ -5,7 +5,7 @@ from dataclasses import asdict
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout,
+    QGroupBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout,
 )
 
 from models.piezo_balance import Piezo1XResult, PiezoSettings
@@ -133,64 +133,88 @@ class PiezoBalancePanel(QFrame):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("双路压电 1X 分析参数")
-        form = QFormLayout(dialog)
+        outer = QVBoxLayout(dialog)
+        columns = QHBoxLayout()
+        outer.addLayout(columns)
+        search_group = QGroupBox("频谱、稳速与校正")
+        search_group.setObjectName("oneXSearchSettings")
+        sync_group = QGroupBox("光电同步与相位")
+        sync_group.setObjectName("oneXSynchronousSettings")
+        search_form = QFormLayout(search_group)
+        sync_form = QFormLayout(sync_group)
+        for group, form in ((search_group, search_form), (sync_group, sync_form)):
+            columns.addWidget(group, 1)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
         ppr = QSpinBox()
         ppr.setRange(1, 100)
         ppr.setValue(self.settings.ppr)
-        form.addRow("FIO3 光电每转脉冲数", ppr)
+        sync_form.addRow("FIO3 光电每转脉冲数", ppr)
         fields = {}
 
-        def number(key: str, label: str, low: float, high: float, decimals: int) -> None:
+        def number(form, key: str, label: str, low: float, high: float, decimals: int, *, initial=None):
             box = QDoubleSpinBox()
+            box.setObjectName(key)
             box.setDecimals(decimals)
             box.setRange(low, high)
-            box.setValue(getattr(self.settings, key))
+            box.setValue(getattr(self.settings, key) if initial is None else initial)
             box.setKeyboardTracking(False)
             form.addRow(label, box)
             fields[key] = box
+            return box
 
-        number("search_min_hz", "1X 搜索下限 Hz", 0.01, 20000, 2)
-        number("search_max_hz", "1X 搜索上限 Hz", 0.02, 25000, 2)
-        number("window_seconds", "独立分析窗 s", 0.5, 10, 1)
-        number("rpm_variation_limit", "窗内转频波动上限（0.02=2%）", 0.0001, 0.5, 4)
-        bad_updates = QSpinBox()
-        bad_updates.setRange(1, 50)
-        bad_updates.setValue(self.settings.max_bad_reference_updates)
-        form.addRow("光电连续异常容忍次数", bad_updates)
-        number("reference_jump_limit", "瞬时转频跳变门限（0.05=5%）", 0.001, 0.5, 3)
-        confirm_updates = QSpinBox()
-        confirm_updates.setRange(2, 50)
-        confirm_updates.setValue(self.settings.reference_change_confirm_updates)
-        form.addRow("新转速连续确认次数", confirm_updates)
-        number("max_reference_held_fraction", "异常保持占比上限（0.10=10%）", 0, 0.9, 3)
-        number("reference_tolerance", "峰频偏离光电参考上限（0.15=15%）", 0.001, 0.9, 3)
-        number("minimum_snr", "最小峰值/频带噪声比", 1, 1000, 1)
-        number("interchannel_delay_us", "右通道相对左通道采样延迟 μs", 0, 1000, 2)
-        number("reference_channel_delay_us", "FIO3 相对左通道采样延迟 μs", 0, 1000, 2)
-        number("synchronous_frequency_tolerance", "同步边沿与测频容差（0.05=5%）", 0.001, 0.9, 3)
-        number("synchronous_period_variation_limit", "同步周期波动上限（0.05=5%）", 0.001, 0.5, 3)
-        number("saturation_spike_fraction_limit", "孤立饱和尖峰容忍占比（0.002=0.2%）", 0, 0.05, 4)
+        number(search_form, "search_min_hz", "1X 搜索下限 Hz", 0.01, 20000, 2)
+        number(search_form, "search_max_hz", "1X 搜索上限 Hz", 0.02, 25000, 2)
+        number(search_form, "window_seconds", "独立分析窗 s", 0.5, 10, 1)
+        number(search_form, "rpm_variation_limit", "窗内转频波动上限 (比例)", 0.0001, 0.5, 4)
+        number(search_form, "reference_tolerance", "峰频偏离参考上限 (比例)", 0.001, 0.9, 3)
+        number(search_form, "minimum_snr", "频谱最低信噪比", 1, 1000, 2)
+        number(
+            search_form, "correction_minimum_snr", "校正最低同步信噪比", 1, 1000, 2,
+            initial=self.settings.effective_correction_minimum_snr,
+        ).setToolTip("双面校正的同步 1X/邻频噪声比；只影响正式判定，不阻止显示弱信号估算。")
+        number(search_form, "saturation_spike_fraction_limit", "孤立饱和点占比上限", 0, 0.05, 4)
         saturation_run = QSpinBox()
         saturation_run.setRange(0, 100)
         saturation_run.setValue(self.settings.saturation_run_limit_samples)
-        form.addRow("连续饱和样本上限", saturation_run)
+        search_form.addRow("连续饱和样本上限", saturation_run)
+
+        bad_updates = QSpinBox()
+        bad_updates.setRange(1, 50)
+        bad_updates.setValue(self.settings.max_bad_reference_updates)
+        sync_form.addRow("光电连续异常容忍次数", bad_updates)
+        number(sync_form, "reference_jump_limit", "瞬时转频跳变门限 (比例)", 0.001, 0.5, 3)
+        confirm_updates = QSpinBox()
+        confirm_updates.setRange(2, 50)
+        confirm_updates.setValue(self.settings.reference_change_confirm_updates)
+        sync_form.addRow("新转速连续确认次数", confirm_updates)
+        number(sync_form, "max_reference_held_fraction", "异常保持占比上限", 0, 0.9, 3)
+        number(sync_form, "interchannel_delay_us", "右相对左采样延迟 μs", 0, 1000, 2)
+        number(sync_form, "reference_channel_delay_us", "FIO3 相对左采样延迟 μs", 0, 1000, 2)
+        number(sync_form, "synchronous_frequency_tolerance", "同步边沿与测频容差 (比例)", 0.001, 0.9, 3)
+        number(sync_form, "synchronous_period_variation_limit", "同步周期波动上限 (比例)", 0.001, 0.5, 3)
         direction = QComboBox()
         direction.addItem("正向（角度增加）", 1)
         direction.addItem("反向（角度减少）", -1)
         direction.setCurrentIndex(0 if self.settings.angle_direction == 1 else 1)
-        form.addRow("角度方向", direction)
-        number("left_angle_offset_degrees", "A 同步角偏置 °", -360, 360, 2)
-        number("right_angle_offset_degrees", "B 同步角偏置 °", -360, 360, 2)
+        sync_form.addRow("角度方向", direction)
+        number(sync_form, "left_angle_offset_degrees", "A 同步角偏置 °", -360, 360, 2)
+        number(sync_form, "right_angle_offset_degrees", "B 同步角偏置 °", -360, 360, 2)
         note = QLabel(
-            "AIN0/AIN3/FIO3 在同一数据流中按固定顺序采样。A/B 同步角是"
-            "1X 电压相位相对 FIO3 下降沿的角度；设置页延迟用于补偿通道轮询时差。"
-            "它还不是最终配重角，旋转方向、光电零位、传感器/放大板相移需用试重标定。"
+            "比例 0.05 = 5%；信噪比填倍数，不是 dB。同步合格时，低于门限仍显示弱信号估算。\n"
+            "A/B 同步角以 FIO3 下降沿为 0°，不等于配重角；配重角由试重标定换算。"
         )
         note.setWordWrap(True)
-        form.addRow(note)
+        outer.addWidget(note)
+        error_label = QLabel()
+        error_label.setStyleSheet("color: #b42318")
+        error_label.setWordWrap(True)
+        error_label.hide()
+        outer.addWidget(error_label)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Save).setText("保存")
-        form.addRow(buttons)
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        outer.addWidget(buttons)
         buttons.rejected.connect(dialog.reject)
 
         def save() -> None:
@@ -214,7 +238,8 @@ class PiezoBalancePanel(QFrame):
                 settings = PiezoSettings.from_dict(values)
                 settings.validate()
             except ValueError as exc:
-                self.status_label.setText(str(exc))
+                error_label.setText(str(exc))
+                error_label.show()
                 return
             if settings != self.settings:
                 self.settings = settings

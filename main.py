@@ -26,8 +26,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     configure_logging(LOG_DIR)
     application = create_application(argv)
     window = MainWindow(CONFIG.load_all(), PROJECT_DIR)
-    window.show()
-    return application.exec()
+    try:
+        window.show()
+        return application.exec()
+    finally:
+        # The event loop can exit without dispatching a window close event.
+        try:
+            window.indexer.shutdown()
+        finally:
+            window.close()
 
 
 if __name__ == "__main__":

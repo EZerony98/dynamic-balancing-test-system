@@ -19,8 +19,8 @@ SUMMARY_FIELD_DEFINITIONS = (
     ("time_s", "本次保存片段起点后的汇总时刻", "s", "数据块末样本相对保存起点的时间"),
     ("sample_index", "该汇总行对应的数据块末样本序号", "sample", "采集会话连续样本序号"),
     ("rpm", "界面显示的平滑转速", "RPM", "fio3_smoothed_frequency_hz×60/PPR"),
-    ("fio3_raw_frequency_hz", "FIO3 直接读取的原始边沿频率", "Hz", "LabJack DIO-EF"),
-    ("fio3_corrected_frequency_hz", "经过设备频率修正的光电频率", "Hz", "原始频率/optical_frequency_divisor"),
+    ("fio3_raw_frequency_hz", "FIO3 实测的原始边沿频率", "Hz", "同流边沿；EF 诊断模式为 EF 读数"),
+    ("fio3_corrected_frequency_hz", "未按 PPR 折算的光电脉冲频率", "Hz", "同流模式等于原始；EF 模式除以设备频率修正系数"),
     ("fio3_smoothed_frequency_hz", "通过跳变确认和短时保持后的界面频率", "Hz", "与界面转速卡一致"),
     ("ppr", "转子每转的有效光电脉冲数", "pulse/rev", "1 表示每圈一次"),
     ("speed_quality", "界面转速质量状态", "text", "稳定/低通平滑/保持/无光电脉冲等"),
@@ -143,7 +143,7 @@ def write_field_dictionary(
          "采集线程给出的 start_sample + 当前样本偏移"),
         *_engineering_rows(raw_name, profiles, spectrum=False),
         (raw_name, "fio3_state", "与振动样本同流时的 FIO3 光电数字电平", "0/1",
-         "纯 LabJack 时同步；NI/LabJack 异步模式可能为空"),
+         "纯 LabJack 时同步；原始文件保留坏样占位值；NI/LabJack 异步模式不用于同步取角"),
     ]
     fft_rows = []
     if include_recording_streams:
@@ -168,9 +168,9 @@ def write_field_dictionary(
             (tach_name, "sample_count", "该数据块实际写入的样本数", "sample", "固定时长末块可能被裁切"),
             (tach_name, "scan_rate_hz", "振动通道采样率", "sample/s", "采集硬件实际采样率"),
             (tach_name, "received_timestamp", "该数据块到达程序时的 Unix 时间戳", "s since epoch", "系统时钟"),
-            (tach_name, "fio3_corrected_frequency_hz", "经设备修正后的转子光电频率", "Hz", "FIO3 原始频率/optical_frequency_divisor"),
-            (tach_name, "fio3_raw_frequency_hz", "LabJack FIO3 直接读到的原始边沿频率", "Hz", "DIO-EF 连续测频"),
-            (tach_name, "dropped_samples", "截至该块报告的丢失样本数", "sample", "采集驱动诊断"),
+            (tach_name, "fio3_corrected_frequency_hz", "未按 PPR 折算的光电脉冲频率", "Hz", "同流模式等于原始；EF 模式除以设备频率修正系数"),
+            (tach_name, "fio3_raw_frequency_hz", "FIO3 实测的原始边沿频率", "Hz", "同流边沿；EF 诊断模式为 EF 读数"),
+            (tach_name, "dropped_samples", "该数据块检测到的坏扫描数", "scan", "采集驱动诊断；同一扫描只计一次"),
         ])
         one_x_name = filenames["one_x"]
         one_x_fields = [

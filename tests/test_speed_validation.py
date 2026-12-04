@@ -94,6 +94,7 @@ class SpeedValidationTest(unittest.TestCase):
         self.assertEqual(self.window.fft_limit_spin_box.value(), 300)
 
     def test_raw_four_x_optical_readback_is_displayed_but_corrected_frequency_drives_rpm(self) -> None:
+        self.window.device_config["poll_hardware_pulses_in_piezo"] = True
         piezo = self.piezo()
         self.window._update_acquisition(AcquisitionChunk(
             piezo=piezo,
@@ -115,6 +116,8 @@ class SpeedValidationTest(unittest.TestCase):
         self.assertIsNone(self.window.latest_balancing)
         self.assertEqual(self.window.speed_card.value_label.text(), "--")
         self.assertEqual(self.window.motor_hall_speed_card.value_label.text(), "9000")
+        self.assertIn("同流 300.00", self.window.motor_hall_speed_card.detail_label.text())
+        self.assertNotIn("÷4", self.window.statusBar().currentMessage())
         self.assertIn("FIO3 光电", self.window.statusBar().currentMessage())
 
     def test_tach_dropout_does_not_stop_piezo_stream(self) -> None:

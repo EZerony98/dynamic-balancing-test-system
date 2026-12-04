@@ -7,9 +7,10 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 from PySide6.QtCore import QMetaObject, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QRegion, QShortcut
 from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QMainWindow, QMessageBox, QSpinBox
 
+from drivers.esp32_indexer import Esp32Indexer
 from drivers.vibration_source import VibrationAcquisitionSource
 from models.data import (
     AcquisitionChunk,
@@ -20,6 +21,12 @@ from models.data import (
 )
 from services.export_service import ExportService
 from services.config_service import ConfigService
+from services.dual_plane_balance import (
+    capture_setup, load_calibration, solve_correction, synchronous_response,
+)
+from services.rotor_indexing import RemovalJob, removal_job
+from repositories.removal_result import RemovalResultStore
+from models.dual_plane_balance import BalanceLimits, InfluenceCalibration
 from models.piezo_balance import Piezo1XResult, PiezoSettings, PiezoSpectrumAnalysis, SIDES
 from models.sensors import (
     SensorProfile,
@@ -43,6 +50,7 @@ from ui.pages.production_pages import (
     TemplateQcPage,
     TrialCalibrationPage,
 )
+from ui.pages.rotor_indexing_page import RotorIndexingPage
 from ui.widgets.measurement_widgets import BalancingDataCard, PlotPanel
 from ui.widgets.piezo_balance_panel import PiezoBalancePanel
 from workers.acquisition_worker import AcquisitionWorker
@@ -71,16 +79,32 @@ class MainWindow(QMainWindow):
             0.1, float(self.spectrum_config.get("record_duration_seconds", 2.0))
         )
         self.phase_config = config["process"].get("phase", {})
+        self.balance_limits = BalanceLimits.from_dict(config["process"].get("dual_plane_limits", {}))
         self.sensor_profiles = sensor_profiles_from_config(
             config["process"].get("sensors", {})
         )
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self)
         self.setWindowTitle(config["app"]["application"]["window_title"])
-        logo_path = self.project_dir / "assets" / "logo.svg"
+        logo_path = self.project_dir / "assets" / "logo.png"
         if logo_path.exists():
-            self.setWindowIcon(QIcon(str(logo_path)))
-            self.ui.brandLogoLabel.setPixmap(QPixmap(str(logo_path)))
+            logo_pixmap = QPixmap(str(logo_path))
+            self.setWindowIcon(QIcon(logo_pixmap))
+            self.ui.brandLogoLabel.setScaledContents(False)
+            self.ui.brandLogoLabel.setAlignment(Qt.AlignCenter)
+            visible_bounds = QRegion(logo_pixmap.mask()).boundingRect()
+            display_pixmap = (
+                logo_pixmap.copy(visible_bounds)
+                if visible_bounds.isValid() and not visible_bounds.isEmpty()
+                else logo_pixmap
+            )
+            self.ui.brandLogoLabel.setPixmap(
+                display_pixmap.scaled(
+                    self.ui.brandLogoLabel.maximumSize(),
+                    Qt.KeepAspectRatio,
+                    Qt.SmoothTransformation,
+                )
+            )
         self.ui.targetFrequencySpinBox.setValue(
             float(self.spectrum_config.get("target_frequency", 154.0))
         )
@@ -89,6 +113,17 @@ class MainWindow(QMainWindow):
         )
 
         self.acquisition_running = False
+        self._stream_starting = False
+        self._stream_stopping = False
+        self._trial_acquisition = False
+        self._pending_removal_job: Optional[RemovalJob] = None
+        self._device_serial = ""
+        self._correction_setup: Optional[dict] = None
+        self._calibrations: Dict[str, InfluenceCalibration] = {}
+        self._calibration_errors: Dict[str, str] = {}
+        self._window_timer = QTimer(self)
+        self._window_timer.setSingleShot(True)
+        self._window_timer.timeout.connect(self._expire_correction_window)
         self.spectrum_enabled = False
         self.active_mode: Optional[str] = None
         self._pending_mode: Optional[str] = None
@@ -164,6 +199,7 @@ class MainWindow(QMainWindow):
         export_dir = self.project_dir / config["app"]["paths"]["exports"]
         self.export_service = ExportService(export_dir)
         self.recording_active = False
+        self._measurement_page_on_start: Optional[Any] = None
         self._record_spectrum_counter = 0
         self._build_measurement_widgets()
         settings = PiezoSettings.from_dict(config["process"].get("piezo_balance", {}))
@@ -216,14 +252,14 @@ class MainWindow(QMainWindow):
         )
         self.target_tone_plot = PlotPanel(
             "左压电 · 候选 1X 正弦分量",
-            "提取幅值 (mV)",
+            "mV",
             "时间 (s)",
             "#7c3aed",
             with_metrics=True,
         )
         self.right_tone_plot = PlotPanel(
             "右压电 · 候选 1X 正弦分量",
-            "提取幅值 (mV)",
+            "mV",
             "时间 (s)",
             "#c24156",
             with_metrics=True,
@@ -302,18 +338,44 @@ class MainWindow(QMainWindow):
         self.ui.measurementPageLayout.setStretch(5, 1)
 
     def _build_application_pages(self) -> None:
-        """Add the non-duplicated production pages around the real dashboard."""
+        """Put the operator-facing balance result first; keep spectra diagnostic."""
         self.dual_plane_page = DualPlaneBalancePage()
+        self.dual_plane_page.speed_tolerance = self.balance_limits.production_speed_tolerance
         self.calibration_page = TrialCalibrationPage(self.project_dir / "data")
+        self.calibration_page.set_speed_tolerance(self.balance_limits.trial_speed_tolerance)
+        self.indexer = Esp32Indexer(self)
+        self.indexing_page = RotorIndexingPage(self.indexer)
+        self.removal_store = RemovalResultStore(self.project_dir / "data" / "removal_jobs" / "latest.json")
+        self.indexing_page.load_saved_requested.connect(self._load_saved_removal_result)
+        self.indexing_page.set_saved_job_available(self.removal_store.path.is_file())
         self.template_page = TemplateQcPage(self.project_dir / "data")
         self.history_page = HistoryPage(self.project_dir / "exports")
-        self.settings_page = SystemSettingsPage(self.config, self.sensor_profiles)
+        self.settings_page = SystemSettingsPage(self.config, self.sensor_profiles, self.balance_limits)
         self.access_page = AccessPage()
         self.log_page = LogPage(self.project_dir / "logs" / "app.log")
+        self.dual_plane_page.install_production_controls(
+            self.ui.productIdLabel,
+            self.ui.productIdEdit,
+            self.ui.measurementTemplateLabel,
+            self.ui.measurementTemplateComboBox,
+            self.ui.spectrumButton,
+            self.ui.stopButton,
+            self.ui.spectrumRecordButton,
+            self.ui.exportButton,
+            self.ui.workflowStatusLabel,
+        )
+        # The workflow controls now live on the production page. Use the
+        # diagnostic page height for live data instead of repeating its steps.
+        self.ui.workflowFrame.hide()
+        # spectrumPage is created by Qt Designer at index 0. Insert the
+        # production page before it so app startup and F3 always return to the
+        # two correction planes rather than the diagnostic spectrum page.
+        self.ui.contentStack.insertWidget(0, self.dual_plane_page)
         pages = (
-            ("实时测量", self.ui.measurementPage),
             ("双面动平衡", self.dual_plane_page),
+            ("频谱诊断", self.ui.spectrumPage),
             ("试重标定", self.calibration_page),
+            ("去重定位", self.indexing_page),
             ("测量模板与 QC", self.template_page),
             ("测试记录", self.history_page),
             ("系统设置", self.settings_page),
@@ -321,9 +383,9 @@ class MainWindow(QMainWindow):
             ("系统日志", self.log_page),
         )
         self.ui.navigationList.clear()
-        for index, (title, page) in enumerate(pages):
+        for title, page in pages:
             self.ui.navigationList.addItem(title)
-            if index:
+            if self.ui.contentStack.indexOf(page) < 0:
                 self.ui.contentStack.addWidget(page)
         self.ui.navigationList.currentRowChanged.connect(self._navigation_changed)
         self.ui.navigationList.setCurrentRow(0)
@@ -333,19 +395,105 @@ class MainWindow(QMainWindow):
         self.settings_page.sensor_settings_changed.connect(
             self._sensor_settings_changed
         )
+        self.settings_page.balance_limits_changed.connect(self._set_balance_limits)
         self.template_page.templates_changed.connect(self._reload_measurement_templates)
+        self.calibration_page.calibrations_changed.connect(
+            self._reload_measurement_templates
+        )
         self._reload_measurement_templates()
 
+    def _set_balance_limits(self, limits: BalanceLimits) -> None:
+        if self.acquisition_running or self._stream_starting or self._stream_stopping:
+            self.settings_page.balance_limits_status.setText("请先停止采集。")
+            return
+        values = asdict(limits)
+        try:
+            limits.validate()
+            ConfigService(self.project_dir / "config").save_section("process", "dual_plane_limits", values)
+        except (OSError, ValueError) as exc:
+            self.settings_page.balance_limits_status.setText("转速限制未保存：%s" % exc)
+            return
+        self.balance_limits = limits
+        self.config["process"]["dual_plane_limits"] = values
+        self.dual_plane_page.speed_tolerance = limits.production_speed_tolerance
+        self.calibration_page.set_speed_tolerance(limits.trial_speed_tolerance)
+        self._product_model_changed()
+        self.settings_page.balance_limits_status.setText("已保存，下次采集使用新限制。")
+
     def _reload_measurement_templates(self) -> None:
-        current = self.ui.measurementTemplateComboBox.currentText()
-        self.ui.measurementTemplateComboBox.clear()
-        self.ui.measurementTemplateComboBox.addItem("未选择模板", None)
+        combo = self.ui.measurementTemplateComboBox
+        current_name = self._selected_product_model_name()
+        blocked = combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("未选择型号", None)
+        self._calibrations.clear()
+        self._calibration_errors.clear()
+        combined: Dict[str, dict] = {}
         for record in self.template_page.records():
-            self.ui.measurementTemplateComboBox.addItem(
-                str(record.get("name", "未命名模板")), record
-            )
-        index = self.ui.measurementTemplateComboBox.findText(current)
-        self.ui.measurementTemplateComboBox.setCurrentIndex(max(0, index))
+            name = str(record.get("name", "")).strip()
+            if not name:
+                continue
+            combined[name] = dict(record)
+            combined[name]["name"] = name
+            combined[name]["has_measurement_template"] = True
+        for payload in self.calibration_page.calibration_models():
+            name = str(payload.get("name", "")).strip()
+            if not name:
+                continue
+            model = combined.setdefault(name, {"name": name})
+            model["has_trial_calibration"] = True
+            try:
+                self._calibrations[name] = load_calibration(payload)
+            except ValueError as exc:
+                self._calibration_errors[name] = str(exc)
+        selected_index = 0
+        for name, record in combined.items():
+            has_template = bool(record.get("has_measurement_template"))
+            has_trial = bool(record.get("has_trial_calibration"))
+            if name in self._calibrations:
+                label = "%s（%s已标定）" % (name, "QC + " if has_template else "")
+            elif has_trial:
+                label = "%s（试重档案待重标）" % name
+            else:
+                label = "%s（QC 模板）" % name
+            combo.addItem(label, record)
+            if name == current_name:
+                selected_index = combo.count() - 1
+        combo.setCurrentIndex(selected_index)
+        combo.blockSignals(blocked)
+        self._product_model_changed(selected_index)
+
+    def _product_model_changed(self, _index: int = -1) -> None:
+        self._clear_removal_job()
+        if self.acquisition_running or self._stream_starting:
+            return
+        name = self._selected_product_model_name()
+        profile = self._calibrations.get(name)
+        self.dual_plane_page.set_product_model(profile, self._calibration_errors.get(name, ""))
+        self.ui.workflowStatusLabel.setText("型号已标定 · 待测量" if profile else "待机 · 输入产品 SN 后开始")
+
+    def _product_id_changed(self, _value: str) -> None:
+        if not self.acquisition_running and not self._stream_starting:
+            self._product_model_changed()
+
+    def _clear_removal_job(self) -> None:
+        self._pending_removal_job = None
+        self.indexing_page.set_job(None)
+
+    def _load_saved_removal_result(self) -> None:
+        if self.indexing_page.measurement_busy or self.indexer.locked or self.indexing_page.job is not None:
+            return
+        try:
+            job = self.removal_store.load()
+        except (OSError, ValueError) as exc:
+            self.indexing_page.set_saved_job_available(self.removal_store.path.is_file())
+            QMessageBox.warning(self, "无法载入去重结果", str(exc))
+        else:
+            self.indexing_page.set_job(job, restored=True)
+
+    def _selected_product_model_name(self) -> str:
+        model = self.ui.measurementTemplateComboBox.currentData()
+        return str(model.get("name", "")) if isinstance(model, dict) else ""
 
     def _sensor_section_title(self, enabled: bool) -> str:
         active = [profile for profile in self.sensor_profiles.values() if profile.enabled]
@@ -410,7 +558,7 @@ class MainWindow(QMainWindow):
         )
 
     def _sensor_settings_changed(self, values: dict) -> None:
-        if self.acquisition_running:
+        if self.acquisition_running or self._stream_starting:
             QMessageBox.warning(
                 self, "请先停止测量",
                 "传感器类型会切换 LabJack/NI 采集设备，请先停止当前测量再保存。",
@@ -426,6 +574,7 @@ class MainWindow(QMainWindow):
         serialized = sensor_profiles_to_dict(profiles)
         self.config["process"]["sensors"] = serialized
         self._apply_sensor_profiles_to_ui()
+        self._product_model_changed()
         self._update_laser_units()
         self._reset_laser_display_buffer()
         self.latest_analysis = None
@@ -463,6 +612,8 @@ class MainWindow(QMainWindow):
         if self.sensor_profiles["right"].enabled:
             required_limits.append(right_limit)
         if any(limit <= 0 for limit in required_limits):
+            if self.dual_plane_page.calibration is not None:
+                return "已载入试重型号 · QC 限值尚未设置"
             return "QC 待设置 · 模板限值尚未填写"
         target_rpm = float(template.get("target_rpm", 0.0))
         tolerance = float(template.get("speed_tolerance_percent", 0.0)) / 100.0
@@ -486,20 +637,28 @@ class MainWindow(QMainWindow):
         if index < 0 or index >= self.ui.contentStack.count():
             return
         self.ui.contentStack.setCurrentIndex(index)
-        if index == 4:
+        current = self.ui.contentStack.currentWidget()
+        if current is self.history_page:
             self.history_page.refresh()
-        elif index == 7:
+        elif current is self.log_page:
             self.log_page.refresh()
+        elif current is self.indexing_page and not self.indexer.connected:
+            self.indexing_page.refresh_ports()
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
             """
             QMainWindow, QWidget { background: #f5f6f8; color: #15171a; }
             #topFrame, #laserHeaderFrame, #workflowFrame, #summaryFrame,
-            #plotPanel, #dataCard, #supportPanel, #supportCard {
+            #plotPanel, #dataCard, #supportPanel, #supportCard,
+            #correctionResult {
                 background: #ffffff; border: 1px solid #dfe3e8; border-radius: 8px;
             }
             #topFrame { border-top: 3px solid #d5122d; }
+            #brandLogoLabel { background: transparent; border: 0; }
+            #titleLabel, #subtitleLabel, #balancingDeviceLabel, #laserDeviceLabel {
+                background: transparent; border: 0;
+            }
             #titleLabel { font-size: 22px; font-weight: 800; color: #111318; }
             #subtitleLabel { color: #687386; font-size: 12px; }
             #balancingDeviceLabel { color: #008f60; font-weight: 700; }
@@ -519,6 +678,7 @@ class MainWindow(QMainWindow):
             #PageTitle { font-size: 24px; font-weight: 800; color: #15171a; }
             #PageHint { color: #667085; font-size: 13px; }
             #supportCardTitle, #supportUnit { color: #667085; }
+            #correctionResultTitle { color: #667085; font-weight: 700; }
             #workflowStepsLabel { color: #667085; font-weight: 600; }
             #workflowStatusLabel {
                 color: #9f0d23; background: #fff1f3; border: 1px solid #ffc8d0;
@@ -540,7 +700,9 @@ class MainWindow(QMainWindow):
             #Primary:hover { background: #ad0d24; border-color: #ad0d24; }
             #stopButton { color: #d5122d; border-color: #f0a0ab; }
             QPushButton:checked { background: #fff1f3; border-color: #d5122d; color: #ad0d24; }
-            QPushButton:disabled { background: #eceff3; color: #98a2b3; border-color: #e1e5ea; }
+            QPushButton:disabled, #Primary:disabled {
+                background: #eceff3; color: #98a2b3; border-color: #e1e5ea;
+            }
             QStatusBar { background: #ffffff; border-top: 1px solid #dfe3e8; color: #667085; }
             """
         )
@@ -564,6 +726,14 @@ class MainWindow(QMainWindow):
         )
         self.ui.exportButton.clicked.connect(self.export_current_data)
         self.ui.productIdEdit.returnPressed.connect(self.toggle_spectrum)
+        self.ui.productIdEdit.textChanged.connect(self._product_id_changed)
+        self.ui.measurementTemplateComboBox.currentIndexChanged.connect(
+            self._product_model_changed
+        )
+        self.calibration_page.start_requested.connect(
+            self.start_calibration_acquisition
+        )
+        self.calibration_page.stop_requested.connect(self.stop_acquisition)
         self._start_shortcut = QShortcut(QKeySequence("F3"), self)
         self._start_shortcut.activated.connect(self.toggle_spectrum)
         self._stop_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self)
@@ -619,11 +789,16 @@ class MainWindow(QMainWindow):
         self.record_worker.error.connect(self._show_record_error)
         self.record_thread.start()
 
-    def _fio3_label(self) -> str:
+    def _uses_ef_speed(self, mode: str) -> bool:
+        return mode == "balancing" or bool(self.device_config.get("poll_hardware_pulses_in_piezo", False))
+
+    def _fio3_label(self, mode: str = "piezo") -> str:
+        if not self._uses_ef_speed(mode):
+            return "FIO3 光电(同流下降沿)"
         divisor = float(self.device_config.get("optical_frequency_divisor", 1.0))
         edge = str(self.device_config.get("optical_edge", "falling")).lower()
         edge_label = "下降沿" if edge == "falling" else "上升沿"
-        base = "FIO3 光电(%s)" % edge_label
+        base = "FIO3 光电(EF/%s)" % edge_label
         return "%s(原始÷%g)" % (base, divisor) if divisor != 1.0 else base
 
     def _update_pulse_source_labels(self) -> None:
@@ -634,10 +809,11 @@ class MainWindow(QMainWindow):
         )
         self.motor_hall_ppr_spin_box.setToolTip(
             "PPR 是被测转子每转产生的有效光电脉冲数；当前每转触发一次，设为 1。\n"
-            "FIO3 当前使用连续下降沿测频，以避免慢上升沿附近的重复触发。\n"
-            "现场 FIO3 读数另按设备参数除以 4 修正，与 PPR 和 4 周期平均无关。")
+            "同流下降沿直接测脉冲频率，只按 PPR 换算 RPM。\n"
+            "旧式 EF 诊断模式才会对设备读数应用频率除数。")
 
     def _show_ready_state(self) -> None:
+        self.calibration_page.set_acquisition_running(False)
         self.ui.balancingDeviceLabel.setText("LabJack T7  ● 未连接")
         self.ui.laserDeviceLabel.setText(
             "AIN0 左 / AIN3 右 + %s | %.1f kScan/s"
@@ -655,13 +831,32 @@ class MainWindow(QMainWindow):
                 self.sensor_profiles["right"].effective_unit,
             )
         )
-        self.ui.workflowStatusLabel.setText("待机 · 输入工件编号后开始")
+        self.ui.workflowStatusLabel.setText("待机 · 输入产品 SN 后开始")
         self.statusBar().showMessage("真实硬件待机 | AIN0/AIN3 振动传感器 + FIO3 光电同步")
 
     def start_acquisition(self) -> None:
         self._request_mode("piezo")
 
+    def start_calibration_acquisition(self) -> None:
+        """Start the real stream without leaving the trial-weight workflow."""
+        if self.acquisition_running or self._stream_starting or self._stream_stopping:
+            return
+        try:
+            capture_setup(
+                self.device_config, self.sensor_profiles, self.balance_panel.settings,
+                "pending", float(self.device_config["piezo_scan_rate"]),
+            )
+        except ValueError as exc:
+            self.calibration_page.invalidate_window(str(exc))
+            return
+        self._measurement_page_on_start = self.calibration_page
+        self._request_mode("piezo")
+
     def _request_mode(self, mode: str) -> None:
+        if self._indexing_blocks_measurement():
+            return
+        if self._stream_starting or self._stream_stopping:
+            return
         if self.acquisition_running:
             if self.active_mode == mode:
                 return
@@ -676,11 +871,27 @@ class MainWindow(QMainWindow):
             return
         self._start_mode(mode)
 
+    def _indexing_blocks_measurement(self) -> bool:
+        if not self.indexer.locked:
+            return False
+        self._measurement_page_on_start = None
+        self.statusBar().showMessage("ESP32 正在定位或停止未确认；请先在去重定位页处理。")
+        return True
+
     def _start_mode(self, mode: str) -> None:
+        if self._indexing_blocks_measurement():
+            return
         self._last_acquisition_error = None
         spectrum_mode = mode == "piezo"
+        self._trial_acquisition = False
         if spectrum_mode:
-            self.ui.navigationList.setCurrentRow(0)
+            target_page = self._measurement_page_on_start or self.dual_plane_page
+            self._measurement_page_on_start = None
+            self._trial_acquisition = target_page is self.calibration_page
+            self.ui.contentStack.setCurrentWidget(target_page)
+            self.ui.navigationList.setCurrentRow(
+                self.ui.contentStack.indexOf(target_page)
+            )
         scan_rate = float(
             self.device_config[
                 "piezo_scan_rate" if spectrum_mode else "balancing_scan_rate"
@@ -690,8 +901,22 @@ class MainWindow(QMainWindow):
             scan_rate, analog=2, digital=1 if spectrum_mode else 3
         )
         if not ok:
+            self._trial_acquisition = False
             QMessageBox.warning(self, "采样预算超限", message)
             return
+        self._stream_starting = True
+        self.settings_page.set_balance_limits_editable(False)
+        self._clear_removal_job()
+        self.indexing_page.set_measurement_busy(True)
+        self._device_serial = ""
+        self._correction_setup = None
+        self._window_timer.stop()
+        self.dual_plane_page.set_product_model(
+            None if self._trial_acquisition else self._calibrations.get(self._selected_product_model_name()),
+            "试重采集中 · 请在试重标定页记录" if self._trial_acquisition else
+            self._calibration_errors.get(self._selected_product_model_name(), ""),
+        )
+        self.calibration_page.set_acquisition_running(True)
         if spectrum_mode:
             self.latest_piezo = None
             self.latest_analysis = None
@@ -726,6 +951,8 @@ class MainWindow(QMainWindow):
             "兼容采集模式运行中"
         )
         self.balance_panel.set_running(True)
+        if self._trial_acquisition or self.dual_plane_page.calibration is not None:
+            self.balance_panel.settings_button.setEnabled(False)
         self.analysis_mode_combo.setEnabled(False)
         self.motor_hall_ppr_spin_box.setEnabled(False)
         self._apply_spectrum_mode(spectrum_mode)
@@ -733,6 +960,8 @@ class MainWindow(QMainWindow):
         self.ui.startButton.setEnabled(False)
         self.ui.stopButton.setEnabled(True)
         self.ui.spectrumButton.setEnabled(False)
+        self.ui.productIdEdit.setEnabled(False)
+        self.ui.measurementTemplateComboBox.setEnabled(False)
         self.ui.workflowStatusLabel.setText("正在连接设备…")
         active_accelerometer = spectrum_mode and any(
             profile.enabled and profile.sensor_type == "accelerometer"
@@ -745,10 +974,44 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage(
             "正在连接 %s | %s / %.1f kScan/s"
-            % (acquisition_label, self._fio3_label(), scan_rate / 1000.0)
+            % (acquisition_label, self._fio3_label(mode), scan_rate / 1000.0)
         )
 
     def stop_acquisition(self) -> None:
+        if self.indexer.locked:
+            self.indexer.stop()
+            return
+        if self._stream_stopping or not (self.acquisition_running or self._stream_starting):
+            return
+        self._stream_stopping = True
+        fresh = self._window_timer.remainingTime() > 0
+        self._window_timer.stop()
+        self._pending_removal_job = None
+        current = self.dual_plane_page.correction_result
+        if fresh and current is not None and not self._trial_acquisition:
+            sn = self.ui.productIdEdit.text().strip()
+            summary = "（%s，%.0f RPM）" % (sn or "未填 SN", current.rpm)
+            self.dual_plane_page.set_correction_result(
+                current,
+                (
+                    "停止采集 · 保留本次弱信号估算%s，仅供查看" % summary
+                    if current.preview_only else "停止采集 · 保留本次试测建议" + summary
+                ),
+                held=True,
+            )
+            calibration = self.dual_plane_page.calibration
+            if not current.preview_only and sn and calibration is not None:
+                try:
+                    self._pending_removal_job = removal_job(
+                        sn, self._selected_product_model_name(), calibration.rotation, current,
+                    )
+                except ValueError:
+                    pass
+        elif self.dual_plane_page.calibration is not None:
+            self.dual_plane_page.set_correction_result(None, "停止采集 · 本次无有效校正结果")
+        self.calibration_page.set_acquisition_running(True)
+        if self._trial_acquisition:
+            self.calibration_page.invalidate_window("正在停止试重采集…")
         self._pending_mode = None
         if self.recording_active:
             self._stop_laser_recording()
@@ -756,14 +1019,16 @@ class MainWindow(QMainWindow):
 
     def toggle_spectrum(self) -> None:
         if self.acquisition_running and self.active_mode == "piezo":
-            self._pending_mode = None
-            if self.recording_active:
-                self._stop_laser_recording()
-            self.ui.spectrumButton.setEnabled(False)
             self.ui.workflowStatusLabel.setText("正在停止…")
             self.statusBar().showMessage("正在停止测量…")
-            self.stop_requested.emit()
+            self.stop_acquisition()
             return
+        if self._stream_starting or self._stream_stopping:
+            return
+        if self.ui.contentStack.currentWidget() is self.calibration_page:
+            self.calibration_page.start.click()
+            return
+        self._measurement_page_on_start = self.dual_plane_page
         self._request_mode("piezo")
 
     def _apply_spectrum_mode(self, enabled: bool) -> None:
@@ -789,7 +1054,7 @@ class MainWindow(QMainWindow):
             "piezo_settings": asdict(self.balance_panel.settings),
             "sensors": sensor_profiles_to_dict(self.sensor_profiles),
             "product_id": self.ui.productIdEdit.text().strip(),
-            "measurement_template": self.ui.measurementTemplateComboBox.currentText(),
+            "measurement_template": self._selected_product_model_name(),
             "record_duration_seconds": self.record_duration_seconds,
             "raw_unit": "V",
             "phase_reference": (
@@ -836,6 +1101,7 @@ class MainWindow(QMainWindow):
         return "保存 %.1f 秒数据" % self.record_duration_seconds
 
     def _device_connected(self, info: Dict[str, Any]) -> None:
+        self._device_serial = str(info["serial"])
         self.ui.balancingDeviceLabel.setText(
             "%s  %s  ● 已连接" % (info.get("name", "采集设备"), info["serial"])
         )
@@ -863,6 +1129,7 @@ class MainWindow(QMainWindow):
             float(chunk.hardware_raw_frequencies.get(
                 "motor_hall", chunk.hardware_frequencies.get("motor_hall", 0.0)
             )),
+            from_stream=chunk.piezo is not None and not self._uses_ef_speed("piezo"),
         )
         if chunk.piezo is not None and self.recording_active:
             self.record_waveform_requested.emit({
@@ -874,7 +1141,7 @@ class MainWindow(QMainWindow):
             % (
                 "AIN0/AIN3 振动通道各 %.1f kScan/s + %s转速" % (status.scan_rate / 1000.0, self._fio3_label())
                 if chunk.piezo is not None
-                else "兼容采集 + %s转速" % self._fio3_label(),
+                else "兼容采集 + %s转速" % self._fio3_label("balancing"),
                 status.device_backlog,
                 status.ljm_backlog,
                 status.dropped_samples,
@@ -882,7 +1149,7 @@ class MainWindow(QMainWindow):
         )
 
     def _update_motor_hall_speed(
-        self, measured_hz: float, raw_hz: Optional[float] = None
+        self, measured_hz: float, raw_hz: Optional[float] = None, *, from_stream: bool = False,
     ) -> None:
         """FIO3 measures the optical rotor or the legacy motor Hall source."""
         raw_hz = measured_hz if raw_hz is None else float(raw_hz)
@@ -894,8 +1161,10 @@ class MainWindow(QMainWindow):
         )
         self.motor_hall_speed_card.update_value(
             "%.0f" % rpm,
-            "原始 %.0f / 修正 %.1f / 平滑 %.1f Hz | PPR %d | %s" % (
-                raw_hz, measured_hz, frequency, ppr, quality),
+            ("同流 %.2f / 平滑 %.1f Hz | PPR %d | %s" % (measured_hz, frequency, ppr, quality)
+             if from_stream else
+             "原始 %.0f / 修正 %.1f / 平滑 %.1f Hz | PPR %d | %s" % (
+                 raw_hz, measured_hz, frequency, ppr, quality)),
             self.motor_hall_rpm_history,
         )
         self.latest_motor_hall_summary = {
@@ -1176,8 +1445,11 @@ class MainWindow(QMainWindow):
             "%s | %s" % (one_x_text, " / ".join(dominant_parts))
         )
 
-    def _draw_dual_tones(self, tones: Dict[str, TargetToneAnalysis], description: str) -> None:
+    def _draw_dual_tones(
+        self, tones: Dict[str, TargetToneAnalysis], description: str, *, preview: bool = False
+    ) -> None:
         left, right = tones.get("left"), tones.get("right")
+        manual = self.balance_panel.settings.analysis_mode == "manual"
         for name, tone, panel in (
             ("左", left, self.target_tone_plot),
             ("右", right, self.right_tone_plot),
@@ -1186,27 +1458,33 @@ class MainWindow(QMainWindow):
             profile = self.sensor_profiles[side]
             if tone is None:
                 panel.set_data(np.array([]), np.array([]))
-                panel.set_title("%s%s · 暂无有效分量" % (name, profile.type_label))
-                panel.set_metrics("本侧暂无有效分量 | %s" % description)
+                panel.set_title("%s%s · 正弦分量" % (name, profile.type_label))
+                message = "本侧暂无有效分量" if profile.enabled else "本侧传感器未安装"
+                panel.set_metrics(message, details=description)
             else:
                 converted_waveform = profile.convert_voltage(tone.waveform)
                 amplitude = profile.convert_amplitude(tone.amplitude)
                 panel.set_data(tone.time_seconds, converted_waveform)
-                panel.set_title("%s%s · %.3f Hz 正弦分量" % (
-                    name, profile.type_label, tone.frequency
-                ))
+                if preview:
+                    title = "候选峰预览（非有效 1X）"
+                else:
+                    title = "%.3f Hz %s" % (
+                        tone.frequency, "手动分量" if manual else "正弦分量"
+                    )
+                panel.set_title("%s%s · %s" % (name, profile.type_label, title))
                 panel.set_metrics(
-                    "峰值 %.4f %s  |  RMS %.4f %s  |  周期 %.3f ms" % (
+                    "峰值 %.4f %s · RMS %.4f %s · 周期 %.3f ms" % (
                         amplitude, profile.effective_unit,
                         amplitude / np.sqrt(2), profile.effective_unit,
                         1000 / tone.frequency if tone.frequency > 0 else 0.0,
                     ),
+                    warning=preview,
                     details=description,
                 )
         frequency = left.frequency if left is not None else (right.frequency if right is not None else 0.0)
         for panel in (self.laser_fft, self.right_fft):
             if frequency > 0:
-                panel.set_frequency_marker(frequency)
+                panel.set_frequency_marker(frequency, preview=preview)
             else:
                 panel.clear_frequency_marker()
 
@@ -1218,7 +1496,7 @@ class MainWindow(QMainWindow):
             unit = self.sensor_profiles[side].effective_unit
             wave.plot.setLabel("left", "传感器输出 (%s)" % unit)
             fft.plot.setLabel("left", "幅值 (%s)" % unit)
-            tone.plot.setLabel("left", "分量峰值 (%s)" % unit)
+            tone.plot.setLabel("left", unit)
         manual = self.balance_panel.settings.analysis_mode == "manual"
         self.ui.targetFrequencySpinBox.setVisible(manual)
         self.ui.targetFrequencyLabel.setVisible(manual)
@@ -1244,6 +1522,10 @@ class MainWindow(QMainWindow):
     def _balance_settings_changed(self, settings: dict, persist: bool = True) -> None:
         new_settings = PiezoSettings.from_dict(settings)
         new_settings.validate()
+        self._product_model_changed()
+        if self.acquisition_running or self._stream_starting:
+            self._window_timer.stop()
+            self.dual_plane_page.set_correction_result(None, "参数已变更 · 等待新窗口")
         self.balance_panel.settings = new_settings
         self.balance_panel.clear("参数已变更，等待新分析窗")
         self.motor_hall_ppr_spin_box.blockSignals(True)
@@ -1286,12 +1568,26 @@ class MainWindow(QMainWindow):
         self.latest_one_x_result = result
         self.balance_panel.update_result(result)
         self.dual_plane_page.update_result(result)
-        self.calibration_page.set_result(result)
+        if self.acquisition_running and not self._stream_stopping and self._correction_setup is not None:
+            settings = self.balance_panel.settings
+            timeout_ms = int(1000 * (settings.window_seconds + 1.0))
+            if self._trial_acquisition:
+                if self.calibration_page.set_result(result, settings):
+                    self._window_timer.start(timeout_ms)
+            elif self.dual_plane_page.calibration is not None:
+                self._update_calibrated_correction(result, settings, timeout_ms)
         if self.recording_active:
             self.record_one_x_requested.emit(result)
         if self.balance_panel.settings.analysis_mode == "search":
             self._display_one_x(result)
-        if result.preview_only:
+        page = self.dual_plane_page
+        if not self._trial_acquisition and page.correction_preview:
+            self.ui.workflowStatusLabel.setText("弱信号估算 · 不用于 QC 或去重定位")
+        elif not self._trial_acquisition and page.calibration is not None and page.correction_result is None:
+            self.ui.workflowStatusLabel.setText("本窗无校正估算 · 见下方原因")
+        elif page.correction_result is not None and page.correction_result.outside_trial_range:
+            self.ui.workflowStatusLabel.setText("试重范围外推 · 请复核")
+        elif result.preview_only:
             self.ui.workflowStatusLabel.setText("候选峰预览 · 等待转速质量通过")
         elif self._active_results_valid(result):
             self.ui.workflowStatusLabel.setText(
@@ -1299,6 +1595,37 @@ class MainWindow(QMainWindow):
             )
         else:
             self.ui.workflowStatusLabel.setText("正在同步分析 · 等待已启用传感器有效")
+
+    def _update_calibrated_correction(
+        self, result: Piezo1XResult, settings: PiezoSettings, timeout_ms: int,
+    ) -> None:
+        page = self.dual_plane_page
+        tolerance = self.balance_limits.production_speed_tolerance
+        try:
+            reading = synchronous_response(result, settings, for_display=True)
+            correction = solve_correction(
+                page.calibration, reading, self._correction_setup, speed_tolerance=tolerance, for_display=True,
+            )
+        except ValueError as exc:
+            # A genuinely invalid measurement is not the same as low SNR.
+            self._window_timer.stop()
+            page.set_correction_result(None, str(exc))
+        else:
+            self._window_timer.start(timeout_ms)
+            page.set_correction_result(
+                correction,
+                "本窗弱信号估算 · %.0f RPM · 仅供查看（悬停看信噪比）" % correction.rpm
+                if correction.preview_only else
+                "试测建议 · %.0f RPM · 确认转向/零位，校正后须复测" % correction.rpm,
+            )
+
+    def _expire_correction_window(self) -> None:
+        if self._trial_acquisition:
+            if self.calibration_page.latest_result is not None:
+                self.calibration_page.invalidate_window("同步窗已过期，等待新数据。")
+        elif self.dual_plane_page.calibration is not None:
+            self.dual_plane_page.set_correction_result(None, "同步窗已过期，等待新数据")
+            self.ui.workflowStatusLabel.setText("校正结果已过期 · 等待新窗")
 
     def _display_one_x(self, result: Piezo1XResult) -> None:
         tones = {}
@@ -1353,17 +1680,7 @@ class MainWindow(QMainWindow):
                     if active_angle is not None else
                     "仅单侧有效 | FIO3 同步角未通过质量门\n%s" % range_text
                 )
-        self._draw_dual_tones(tones, description)
-        if result.preview_only:
-            for name, side, panel in (
-                ("左", result.left, self.target_tone_plot),
-                ("右", result.right, self.right_tone_plot),
-            ):
-                if side.preview:
-                    side_name = "left" if name == "左" else "right"
-                    panel.set_title("%s%s · 候选峰预览（非有效 1X）" % (
-                        name, self.sensor_profiles[side_name].type_label
-                    ))
+        self._draw_dual_tones(tones, description, preview=result.preview_only)
 
     def _show_record_error(self, message: str) -> None:
         # A storage/report error must not falsely mark a healthy T7 disconnected.
@@ -1398,6 +1715,7 @@ class MainWindow(QMainWindow):
 
     def _stream_started(self, scan_rate: float, mode: str) -> None:
         self._last_acquisition_error = None
+        self._stream_starting = False
         self.acquisition_running = True
         self.active_mode = mode
         self.spectrum_enabled = mode == "piezo"
@@ -1407,15 +1725,35 @@ class MainWindow(QMainWindow):
         self.ui.spectrumRecordButton.setEnabled(self.spectrum_enabled)
         self.ui.spectrumButton.setEnabled(False)
         self.ui.spectrumButton.setText("测量中")
+        if not self._stream_stopping and mode == "piezo" and (
+            self._trial_acquisition or self.dual_plane_page.calibration is not None
+        ):
+            try:
+                self._correction_setup = capture_setup(
+                    self.device_config, self.sensor_profiles, self.balance_panel.settings,
+                    self._device_serial, scan_rate,
+                )
+            except ValueError as exc:
+                if self._trial_acquisition:
+                    self.calibration_page.invalidate_window(str(exc))
+                else:
+                    self.dual_plane_page.set_correction_result(None, str(exc))
+            else:
+                if self._trial_acquisition:
+                    self.calibration_page.set_acquisition_running(True, self._correction_setup)
+                elif self.dual_plane_page.calibration.setup != self._correction_setup:
+                    self.dual_plane_page.set_correction_result(
+                        None, "当前采集卡、传感器或光电参数与标定不一致",
+                    )
         self.ui.productIdEdit.setEnabled(False)
         self.ui.measurementTemplateComboBox.setEnabled(False)
         self.ui.workflowStatusLabel.setText("采集中 · 等待稳速与有效分析窗")
         self.ui.laserDeviceLabel.setText(
             "%s | %.1f kScan/s%s"
             % (
-                "AIN0/AIN3 振动传感器 + %s(EF)" % self._fio3_label()
+                "AIN0/AIN3 振动传感器 + %s" % self._fio3_label()
                 if self.spectrum_enabled
-                else "FIO0/FIO1/FIO2/AIN0/AIN3 + %s(EF)" % self._fio3_label(),
+                else "FIO0/FIO1/FIO2/AIN0/AIN3 + %s" % self._fio3_label("balancing"),
                 scan_rate / 1000.0,
                 " | 真实振动测量" if self.spectrum_enabled else " | 兼容采集",
             )
@@ -1423,11 +1761,35 @@ class MainWindow(QMainWindow):
 
     def _stream_stopped(self) -> None:
         previous_mode = self.active_mode
+        was_trial = self._trial_acquisition
+        self._stream_starting = False
+        self._stream_stopping = False
+        self._trial_acquisition = False
+        self._correction_setup = None
+        self._window_timer.stop()
         self.acquisition_running = False
         self.active_mode = None
+        job, self._pending_removal_job = self._pending_removal_job, None
+        save_error = None
+        if job is not None and not was_trial and not self._last_acquisition_error:
+            try:
+                self.removal_store.save(job)
+            except (OSError, ValueError) as exc:
+                save_error = "本次结果仅交接到去重页，写入文件失败：%s" % exc
+            self.indexing_page.set_job(job)
+            self.indexing_page.set_saved_job_available(self.removal_store.path.is_file())
+        self.indexing_page.set_measurement_busy(False)
+        self.settings_page.set_balance_limits_editable(True)
         self.balance_panel.set_running(False)
         self.analysis_mode_combo.setEnabled(True)
         self.motor_hall_ppr_spin_box.setEnabled(True)
+        self.calibration_page.set_acquisition_running(False)
+        if was_trial:
+            self.calibration_page.invalidate_window(
+                self._last_acquisition_error or "已停止采集；可保存标定或开始下一步骤。"
+            )
+        elif self._last_acquisition_error:
+            self.dual_plane_page.set_correction_result(None, "采集异常 · 清除校正结果")
         self.ui.startButton.setEnabled(False)
         self.ui.stopButton.setEnabled(False)
         self.ui.stopButton.setText("停止  Del")
@@ -1448,8 +1810,17 @@ class MainWindow(QMainWindow):
                 self.ui.workflowStatusLabel.setText("采集失败 · 请查看错误提示")
                 self.statusBar().showMessage(self._last_acquisition_error)
             else:
-                self.ui.workflowStatusLabel.setText("已停止 · 可开始下一次测量")
-                self.statusBar().showMessage("LabJack T7 | 已安全停止")
+                weak = not was_trial and self.dual_plane_page.correction_preview
+                self.ui.workflowStatusLabel.setText(
+                    "已停止 · 弱信号估算" if weak else
+                    "已停止 · 可查看去重定位" if self.indexing_page.job else "已停止 · 可开始下一次测量"
+                )
+                self.statusBar().showMessage(
+                    save_error or (
+                        "测量已停止 · 本次去重结果已保存" if job else
+                        "测量已停止 · 仅保留弱信号估算，未交接去重" if weak else "LabJack T7 | 已停止采集"
+                    )
+                )
 
     def export_current_data(self) -> None:
         if (
@@ -1461,7 +1832,7 @@ class MainWindow(QMainWindow):
                 self.latest_piezo,
                 self.latest_analysis,
                 product_id=self.ui.productIdEdit.text().strip(),
-                measurement_template=self.ui.measurementTemplateComboBox.currentText(),
+                measurement_template=self._selected_product_model_name(),
                 sensors=sensor_profiles_to_dict(self.sensor_profiles),
                 device=self.device_config,
                 summary=self._measurement_summary(self.latest_piezo),
@@ -1720,6 +2091,12 @@ class MainWindow(QMainWindow):
 
     def _show_error(self, message: str) -> None:
         self._last_acquisition_error = message
+        self._correction_setup = None
+        self._window_timer.stop()
+        self._clear_removal_job()
+        self.dual_plane_page.set_correction_result(None, "采集异常 · 清除校正结果")
+        self.calibration_page.set_acquisition_running(False)
+        self.settings_page.set_balance_limits_editable(True)
         self.statusBar().showMessage(message)
         self.ui.startButton.setEnabled(False)
         self.ui.spectrumButton.setEnabled(True)
@@ -1741,6 +2118,7 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event: object) -> None:
+        self.indexer.shutdown()
         if self.record_thread.isRunning():
             QMetaObject.invokeMethod(
                 self.record_worker, "stop", Qt.BlockingQueuedConnection
