@@ -14,11 +14,12 @@ from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QDoubleSp
 
 from main import CONFIG
 from models.data import AcquisitionChunk, PiezoChunk, TargetToneAnalysis
+from models.dual_plane_balance import DualPlaneCorrection, InfluenceCalibration, PlaneCorrection
 from models.piezo_balance import Piezo1XResult, PiezoSettings, PiezoSideResult
 from repositories.removal_result import RemovalResultStore
 from services.config_service import ConfigService
 from ui.main_window import MainWindow
-from ui.pages.production_pages import TrialCalibrationPage
+from ui.pages.production_pages import DualPlaneBalancePage, TrialCalibrationPage
 from utils.paths import PROJECT_DIR
 from workers.acquisition_worker import AcquisitionWorker
 
@@ -27,6 +28,76 @@ class PiezoBalanceUiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    @staticmethod
+    def _angle_swing_page():
+        page = DualPlaneBalancePage()
+        page.set_product_model(InfluenceCalibration(
+            ((1 + 0j, 0j), (0j, 1 + 0j)), 9000, (.01, .01), (3.5, 3.5), "cw", 1.0, {},
+        ))
+        return page
+
+    @staticmethod
+    def _angle_swing_result(left, right, *, weak=False):
+        def plane(remove_cw):
+            if remove_cw is None:
+                return PlaneCorrection(0.0, 0.0, None)
+            addition = (remove_cw - 180.0) % 360.0
+            return PlaneCorrection(
+                .001, .286, None if weak else addition, display_angle_along_rotation=addition,
+            )
+
+        return DualPlaneCorrection(9000, plane(left), plane(right), "弱信号" if weak else "")
+
+    def test_correction_sector_crosses_zero_and_follows_readout_and_correction_mode(self):
+        page = self._angle_swing_page()
+        self.addCleanup(page.close)
+        page.set_correction_result(self._angle_swing_result(350, 20))
+        self.assertIsNone(page.left_polar.angle_swing)
+        latest = self._angle_swing_result(14, 55, weak=True)
+        page.set_correction_result(latest)
+
+        left = page.left_polar.angle_swing
+        right = page.right_polar.angle_swing
+        self.assertEqual((left.start_degrees, left.span_degrees), (350, 24))
+        self.assertEqual((right.start_degrees, right.span_degrees), (20, 35))
+        self.assertEqual(page.left_polar.angle, 14)
+        self.assertTrue(left.includes_estimates)
+        self.assertIn("350.0° → 14.0°", left.caption)
+        self.assertIn("含估算", left.caption)
+
+        page.direction.setCurrentIndex(page.direction.findData("ccw"))
+        left = page.left_polar.angle_swing
+        self.assertEqual((left.start_degrees, left.span_degrees), (346, 24))
+        self.assertEqual(page.left_polar.angle, 346)
+        page.correction.setCurrentIndex(page.correction.findData(False))
+        left = page.left_polar.angle_swing
+        self.assertEqual((left.start_degrees, left.span_degrees), (166, 24))
+        self.assertEqual(page.left_polar.angle, 166)
+        page.set_correction_result(latest, held=True)
+        self.assertEqual(page.left_polar.angle_swing, left)
+        self.assertEqual(left.window_count, 2)
+
+    def test_correction_sector_keeps_only_recent_windows_and_resets_on_invalid_result(self):
+        page = self._angle_swing_page()
+        self.addCleanup(page.close)
+        page.set_correction_result(self._angle_swing_result(200, 42))
+        for angle in range(350, 356):
+            page.set_correction_result(self._angle_swing_result(angle, None))
+        left = page.left_polar.angle_swing
+        self.assertEqual((left.start_degrees, left.span_degrees, left.window_count), (350, 5, 6))
+        self.assertFalse(left.includes_estimates)
+        self.assertIsNone(page.right_polar.angle_swing)
+
+        page.set_correction_result(None, "采集异常")
+        self.assertIsNone(page.left_polar.angle_swing)
+        current = self._angle_swing_result(25, 42)
+        page.set_correction_result(current)
+        self.assertIsNone(page.left_polar.angle_swing)
+        page.set_correction_result(current)
+        self.assertEqual(page.left_polar.angle_swing.span_degrees, 0.0)
+        page.clear_measurement()
+        self.assertIsNone(page.left_polar.angle_swing)
 
     def test_speed_limits_are_independent_and_saved_without_touching_one_x(self):
         config = CONFIG.load_all()
@@ -561,12 +632,17 @@ class PiezoBalanceUiTest(unittest.TestCase):
                 self.assertEqual(window.removal_store.load(), job)
                 window.ui.spectrumButton.click()
                 stream_started()
+                window._update_piezo_one_x(sample(values * np.exp(1j * np.deg2rad(12))))
                 window._update_piezo_one_x(sample(values))
+                swing = production.left_polar.angle_swing
+                self.assertIsNotNone(swing)
+                self.assertAlmostEqual(swing.span_degrees, 12.0)
                 window.stop_acquisition()
                 self.assertIsNone(window.indexing_page.job)
                 window._stream_stopped()
                 self.assertIn("保留本次试测建议（SN-A", production.correction_status.text())
                 self.assertEqual(production.left_mass_value.text(), "45.000 mg")
+                self.assertEqual(production.left_polar.angle_swing, swing)
                 self.assertEqual(window.indexing_page.job.sn, "SN-A")
                 self.assertAlmostEqual(window.indexing_page.job.left.angle_cw, 215)
                 self.assertAlmostEqual(window.indexing_page.job.right.angle_cw, 55)
@@ -577,6 +653,7 @@ class PiezoBalanceUiTest(unittest.TestCase):
                     self.assertIn("停止未确认", window.statusBar().currentMessage())
                 window.ui.productIdEdit.setText("SN-B")
                 self.assertEqual(production.left_mass_value.text(), "-- mg")
+                self.assertIsNone(production.left_polar.angle_swing)
                 self.assertIsNone(window.indexing_page.job)
                 window.indexing_page.load_saved_button.click()
                 self.assertEqual(window.indexing_page.job, window.removal_store.load())

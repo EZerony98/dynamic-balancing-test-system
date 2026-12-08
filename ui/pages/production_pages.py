@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional
 from uuid import uuid4
@@ -56,6 +58,7 @@ from services.dual_plane_balance import (
 RED = "#d5122d"
 BLUE = "#1769aa"
 AMBER = "#b45309"
+ANGLE_SWING_WINDOWS = 6
 
 
 def _heading(title: str, description: str) -> QVBoxLayout:
@@ -107,6 +110,23 @@ class MetricCard(QFrame):
         self.value_label.setText(value)
 
 
+@dataclass(frozen=True)
+class AngleSwing:
+    start_degrees: float
+    span_degrees: float
+    window_count: int
+    includes_estimates: bool
+
+    @property
+    def caption(self) -> str:
+        start = round(self.start_degrees, 1) % 360.0
+        end = round(self.start_degrees + self.span_degrees, 1) % 360.0
+        return "近 %d 窗 · %.1f° → %.1f° · 跨度 %.1f°%s" % (
+            self.window_count, start, end, self.span_degrees,
+            " · 含估算" if self.includes_estimates else "",
+        )
+
+
 class PolarVectorWidget(QWidget):
     def __init__(self, title: str, color: str) -> None:
         super().__init__()
@@ -116,26 +136,50 @@ class PolarVectorWidget(QWidget):
         self.angle: Optional[float] = None
         self.clockwise = False
         self.estimated = False
+        self.angle_swing: Optional[AngleSwing] = None
         self.empty_text = "等待有效同步 1X"
         self.setMinimumSize(340, 340)
 
     def set_vector(
         self, amplitude: Optional[float], angle: Optional[float], *, clockwise: bool = False,
-        estimated: bool = False,
+        estimated: bool = False, angle_swing: Optional[AngleSwing] = None,
     ) -> None:
         self.amplitude = amplitude
         self.angle = angle
         self.clockwise = clockwise
         self.estimated = estimated
+        self.angle_swing = angle_swing if amplitude is not None and angle is not None else None
+        self.setToolTip(
+            "%s\n扇形表示近期读数的角度摆动，仅供观察，不用于去重定位。"
+            % self.angle_swing.caption if self.angle_swing else ""
+        )
         self.update()
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.fillRect(self.rect(), QColor("#ffffff"))
-        margin = 44
-        radius = max(28.0, (min(self.width(), self.height()) - 2 * margin) / 2)
-        center = QPointF(self.width() / 2, self.height() / 2 + 8)
+        # Reserve a line below the degree labels without shifting the plot
+        # when there are not yet enough samples for a sector.
+        radius = max(28.0, min(self.width() - 88, self.height() - 100) / 2)
+        center = QPointF(self.width() / 2, self.height() / 2 + 4)
+        swing = self.angle_swing
+        if swing is not None and (sweep := round(swing.span_degrees * 16)):
+            fill = QColor(self.color)
+            fill.setAlpha(42)
+            border = QColor(self.color)
+            border.setAlpha(115)
+            sign = -1 if self.clockwise else 1
+            painter.save()
+            painter.setBrush(fill)
+            painter.setPen(QPen(border, 1.0, Qt.DashLine if swing.includes_estimates else Qt.SolidLine))
+            painter.drawPie(
+                QRectF(center.x() - radius, center.y() - radius, 2 * radius, 2 * radius),
+                sign * round(swing.start_degrees * 16),
+                sign * sweep,
+            )
+            painter.restore()
+
         painter.setPen(QPen(QColor("#dfe3e8"), 1))
         for ratio in (0.25, 0.5, 0.75, 1.0):
             painter.drawEllipse(center, radius * ratio, radius * ratio)
@@ -160,6 +204,14 @@ class PolarVectorWidget(QWidget):
         painter.setPen(QColor("#15171a"))
         painter.setFont(QFont("PingFang SC", 13, QFont.DemiBold))
         painter.drawText(QRectF(0, 8, self.width(), 24), Qt.AlignCenter, self.title)
+        if swing is not None:
+            painter.setPen(QColor(AMBER if swing.includes_estimates else "#667085"))
+            painter.setFont(QFont("PingFang SC", 9))
+            painter.drawText(
+                QRectF(0, center.y() + radius + 23, self.width(), 19),
+                Qt.AlignCenter,
+                swing.caption,
+            )
         if self.amplitude is None or self.angle is None:
             painter.setPen(QColor("#98a2b3"))
             painter.drawText(
@@ -196,6 +248,7 @@ class DualPlaneBalancePage(QWidget):
         self.sensor_profiles = sensor_profiles_from_config()
         self.calibration: Optional[InfluenceCalibration] = None
         self.correction_result: Optional[DualPlaneCorrection] = None
+        self._recent_corrections: deque[DualPlaneCorrection] = deque(maxlen=ANGLE_SWING_WINDOWS)
         self.speed_tolerance = DEFAULT_PRODUCTION_SPEED_TOLERANCE
         self._measurement: Optional[Piezo1XResult] = None
         self._held = False
@@ -367,6 +420,7 @@ class DualPlaneBalancePage(QWidget):
         self._held = False
         self._measurement = None
         self.correction_result = None
+        self._recent_corrections.clear()
         for card in (self.rpm, self.left, self.right, self.phase):
             card.set_value("--")
         self._render_planes()
@@ -414,6 +468,10 @@ class DualPlaneBalancePage(QWidget):
     ) -> None:
         self.correction_result = result
         self._held = result is not None and held
+        if result is None:
+            self._recent_corrections.clear()
+        elif not held and self.calibration is not None:
+            self._recent_corrections.append(result)
         if self.calibration is None:
             text = status or "未选已标定型号 · 仅显示振动响应"
         else:
@@ -436,6 +494,33 @@ class DualPlaneBalancePage(QWidget):
         self.correction_status.setText(text)
         self.correction_status.setToolTip(result.weak_reason if self.correction_preview else text)
         self._render_planes()
+
+    def _recent_angle_swing(self, side: str, readout: str, remove: bool) -> Optional[AngleSwing]:
+        if self.calibration is None:
+            return None
+        # Start from the same fixed convention for all samples so changing
+        # add/remove or the displayed direction cannot change the coverage.
+        angles = []
+        includes_estimates = False
+        for result in self._recent_corrections:
+            plane = getattr(result, side)
+            angle = correction_angle(plane, self.calibration.rotation, "cw", False, for_display=True)
+            if angle is not None and math.isfinite(angle):
+                angles.append(angle)
+                includes_estimates |= result.preview_only or plane.addition_angle_along_rotation is None
+        if len(angles) < 2:
+            return None
+        angles.sort()
+        wrapped = angles + [angles[0] + 360.0]
+        # The minimum covering sector is the complement of the largest gap.
+        gap = max(range(len(angles)), key=lambda index: wrapped[index + 1] - wrapped[index])
+        start = angles[(gap + 1) % len(angles)]
+        span = max(0.0, 360.0 - (wrapped[gap + 1] - wrapped[gap]))
+        if remove:
+            start += 180.0
+        if readout == "ccw":
+            start = -(start + span)
+        return AngleSwing(start % 360.0, span, len(angles), includes_estimates)
 
     def _render_planes(self) -> None:
         readout = self.direction.currentData()
@@ -469,12 +554,14 @@ class DualPlaneBalancePage(QWidget):
                         mass_title.setText("估算%s质量" % action)
                         angle_title.setText("估算%s角（从 A 端看）" % action)
                     if angle is not None:
-                        angle = round(angle, 1) % 360.0
-                        angle_label.setText(approx + "%.1f°" % angle)
+                        angle_label.setText(approx + "%.1f°" % (round(angle, 1) % 360.0))
                     else:
                         angle_label.setText("无角度")
                         polar.empty_text = "校正量为零，角度无定义"
-                    polar.set_vector(plane.mass_mg, angle, clockwise=readout == "cw", estimated=estimated)
+                    polar.set_vector(
+                        plane.mass_mg, angle, clockwise=readout == "cw", estimated=estimated,
+                        angle_swing=self._recent_angle_swing(side, readout, remove),
+                    )
                     if self.correction_preview:
                         sync_text = "FIO3 已同步"
                         quality = " · 弱信号估算，不用于去重定位或 QC"
