@@ -1,5 +1,6 @@
 """Selectable LabJack-only or NI-9234 + LabJack vibration acquisition."""
 
+from dataclasses import replace
 from typing import Any, Dict, Iterable, Mapping, Tuple
 
 import numpy as np
@@ -66,12 +67,12 @@ def _resample(values: np.ndarray, count: int) -> np.ndarray:
 
 
 class VibrationAcquisitionSource(AcquisitionSource):
-    """Use NI only for selected IEPE sides; LabJack always supplies FIO3.
+    """Use NI only for selected NI sides; LabJack always supplies FIO3.
 
     NI-DAQmx returns acceleration in g.  The existing application keeps its
     raw analysis contract in volts, so NI values are converted to the
     sensitivity-equivalent sensor voltage before entering the common 1X
-    analyzer.  The UI converts that voltage back to g or m/s² exactly once.
+    analyzer. Conditioned IEPE on T7 is already voltage and stays unmodified.
     """
 
     def __init__(
@@ -80,7 +81,7 @@ class VibrationAcquisitionSource(AcquisitionSource):
         self.config = dict(config)
         self.config["channels"] = dict(config.get("channels", {}))
         self.sensor_profiles = sensor_profiles_from_config(sensor_profiles)
-        self.labjack = LabJackT7Source(self.config)
+        self.labjack = LabJackT7Source(dict(self.config))
         self.scan_rate = float(self.config["piezo_scan_rate"])
         self.scans_per_read = int(self.config["piezo_scans_per_read"])
         self.mode = "piezo"
@@ -94,11 +95,16 @@ class VibrationAcquisitionSource(AcquisitionSource):
             raise RuntimeError("切换传感器采集设备前请先停止测量")
         self.sensor_profiles = sensor_profiles_from_config(profiles)
 
-    def _accelerometer_sides(self) -> list:
+    def _ni_input_sides(self) -> list:
         return [
             side for side, profile in self.sensor_profiles.items()
-            if profile.enabled and profile.sensor_type == "accelerometer"
+            if profile.uses_ni
         ]
+
+    def _external_iepe_active(self) -> bool:
+        return self.mode == "piezo" and any(
+            profile.uses_external_iepe for profile in self.sensor_profiles.values()
+        )
 
     def _open_ni(self) -> None:
         try:
@@ -191,8 +197,9 @@ class VibrationAcquisitionSource(AcquisitionSource):
     def open(self, mode: str = "piezo") -> dict:
         self.mode = str(mode)
         self._sample_offset = 0
-        self._ni_sides = self._accelerometer_sides() if self.mode == "piezo" else []
+        self._ni_sides = self._ni_input_sides() if self.mode == "piezo" else []
         try:
+            self.labjack.config["piezo_scan_rate"] = self.config["piezo_scan_rate"]
             if self._ni_sides:
                 self._open_ni()
                 # NI-9234 may coerce the requested rate. Ask LabJack for the
@@ -210,6 +217,8 @@ class VibrationAcquisitionSource(AcquisitionSource):
             else "balancing_scans_per_read"
         ])
         if not self._ni_sides:
+            if self._external_iepe_active():
+                return {**info, "name": "LabJack T7 + 外置 IEPE"}
             return info
         ni = dict(self.config.get("ni9234", {}))
         return {
@@ -226,6 +235,10 @@ class VibrationAcquisitionSource(AcquisitionSource):
     def read(self) -> AcquisitionChunk:
         labjack_chunk = self.labjack.read()
         if not self._ni_sides or self.mode != "piezo":
+            if self._external_iepe_active() and labjack_chunk.piezo is not None:
+                return replace(labjack_chunk, piezo=replace(
+                    labjack_chunk.piezo, acquisition_backend="labjack+external_iepe",
+                ))
             return labjack_chunk
         if self.task is None or labjack_chunk.piezo is None:
             raise RuntimeError("NI-9234/LabJack 混合采集尚未启动")

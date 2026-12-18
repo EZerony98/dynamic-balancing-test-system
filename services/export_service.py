@@ -170,7 +170,7 @@ class ExportService:
         channels = dict(device.get("channels", {}))
         channel_sources = {}
         for side, profile in profiles.items():
-            if profile.sensor_type == "accelerometer":
+            if profile.uses_ni:
                 channel_sources[side] = "NI-9234 %s/%s" % (
                     ni.get("module", "auto"),
                     ni.get("%s_channel" % side, "ai0" if side == "left" else "ai1"),

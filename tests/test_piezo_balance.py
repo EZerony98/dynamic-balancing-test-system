@@ -10,7 +10,7 @@ import numpy as np
 
 from models.data import Metrics, PiezoChunk
 from models.piezo_balance import PiezoSettings, PiezoSpectrumAnalysis
-from models.sensors import SensorProfile, sensor_profiles_from_config
+from models.sensors import LABJACK_IEPE, SensorProfile, sensor_profiles_from_config
 from services.piezo_balance import DualPiezoAnalyzer
 from services.dual_plane_balance import synchronous_response
 from services.export_service import ExportService
@@ -120,6 +120,31 @@ class DualPiezoAnalyzerTest(unittest.TestCase):
         self.assertTrue(result.shaft_angle_synchronous)
         self.assertAlmostEqual(result.reference_hz, frequency, places=6)
         self.assertAlmostEqual(result.rpm, 7500.0, places=3)
+
+    def test_dual_352b_keeps_absolute_phase_and_converts_voltage_once(self) -> None:
+        profile = dict(sensor_type="accelerometer", input_source=LABJACK_IEPE,
+                       model="PCB 352B + A1001", sensitivity_mv_per_g=1000, display_unit="g")
+        profiles = {"left": profile, "right": profile}
+        settings = PiezoSettings(
+            window_seconds=2, interchannel_delay_us=0, reference_channel_delay_us=0,
+        )
+        self.analyzer = DualPiezoAnalyzer(settings, sensor_profiles=profiles)
+        frequency = 125.0
+        count = self.rate * 2
+        phase = 2 * np.pi * frequency * (np.arange(count) - 15.5) / self.rate
+        reference = np.ones(count)
+        for edge in range(16, count, int(self.rate / frequency)):
+            reference[edge:edge + 4] = 0
+        result = self.run_window(.4 * np.cos(phase + np.deg2rad(32)),
+                                 .7 * np.cos(phase + np.deg2rad(107)),
+                                 pulse_hz=frequency, reference=reference)
+        reading = synchronous_response(result, settings, for_trial=True)
+        self.assertAlmostEqual(reading.rpm, 7500.0)
+        self.assertAlmostEqual(result.left.shaft_phase_degrees, 32.0, delta=.3)
+        self.assertAlmostEqual(result.right.shaft_phase_degrees, 107.0, delta=.3)
+        profiles = sensor_profiles_from_config(profiles)
+        self.assertAlmostEqual(profiles["left"].convert_amplitude(abs(reading.voltage[0])), .4)
+        self.assertAlmostEqual(profiles["right"].convert_amplitude(abs(reading.voltage[1])), .7)
 
     def test_quiet_baseline_fit_needs_synchronous_tach_not_a_visible_peak(self) -> None:
         count = self.rate * 2
@@ -514,6 +539,8 @@ class PiezoRecordTest(unittest.TestCase):
             recorder.append_waveform(PiezoChunk(
                 channels={"left": np.array([.002]), "right": np.array([-.03])},
                 reference_state=np.array([1.0]), scan_rate=25_600,
+                acquisition_backend="ni9234+labjack",
+                channels_synchronized=False, reference_synchronized=False,
             ), 180.0)
             recorder.stop()
             with (path / "ACC-01_piezo_left_right_raw.csv").open(
@@ -529,6 +556,45 @@ class PiezoRecordTest(unittest.TestCase):
                 (path / "measurement_metadata.json").read_text()
             )
             self.assertFalse(metadata["shaft_angle_synchronous"])
+
+    def test_a1001_record_and_current_export_keep_t7_sync_and_volts(self) -> None:
+        profile = dict(sensor_type="accelerometer", input_source=LABJACK_IEPE,
+                       model="PCB 352B + A1001", sensitivity_mv_per_g=1000, display_unit="g")
+        sensors = {"left": profile, "right": profile}
+        chunk = PiezoChunk(
+            channels={"left": np.array([.125]), "right": np.array([-.25])},
+            reference_state=np.array([1.0]), acquisition_backend="labjack+external_iepe",
+        )
+
+        def read_raw(path):
+            with path.open(encoding="utf-8-sig") as handle:
+                return next(csv.DictReader(handle))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            recorder = PiezoRecordService(root / "recording")
+            recorded = recorder.start({"sensors": sensors, "product_id": "A1001"})
+            recorder.append_waveform(chunk, 150.0)
+            recorder.stop()
+            metadata = json.loads((recorded / "measurement_metadata.json").read_text())
+            self.assertEqual(metadata["acquisition_backend"], "labjack+external_iepe")
+            self.assertTrue(metadata["shaft_angle_synchronous"])
+            self.assertEqual(read_raw(recorded / "A1001_piezo_left_right_raw.csv")["left_acceleration_g"], "0.125")
+
+            paths = ExportService(root / "export").export_piezo(
+                chunk, PiezoSpectrumAnalysis(
+                    frequencies=np.array([150.0]),
+                    amplitudes={"left": np.array([.125]), "right": np.array([.25])},
+                    metrics={"left": Metrics(), "right": Metrics()}, frequency_resolution=.5,
+                ), sensors=sensors,
+            )
+            metadata = json.loads((paths["raw"].parent / "measurement_metadata.json").read_text())
+            self.assertEqual(metadata["channels"]["left"], "AIN0")
+            self.assertEqual(metadata["channels"]["right"], "AIN3")
+            self.assertTrue(metadata["reference_synchronized"])
+            raw = read_raw(paths["raw"])
+            self.assertEqual(raw["right_voltage_v"], "-0.25")
+            self.assertEqual(raw["right_acceleration_g"], "-0.25")
 
     def test_fixed_duration_record_trims_last_chunk_and_writes_dictionary(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

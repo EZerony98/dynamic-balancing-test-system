@@ -16,6 +16,7 @@ from main import CONFIG
 from models.data import AcquisitionChunk, PiezoChunk, TargetToneAnalysis
 from models.dual_plane_balance import DualPlaneCorrection, InfluenceCalibration, PlaneCorrection
 from models.piezo_balance import Piezo1XResult, PiezoSettings, PiezoSideResult
+from models.sensors import LABJACK_IEPE
 from repositories.removal_result import RemovalResultStore
 from services.config_service import ConfigService
 from ui.main_window import MainWindow
@@ -132,6 +133,7 @@ class PiezoBalanceUiTest(unittest.TestCase):
 
     def test_two_traces_and_synchronized_response_angles_without_fake_unbalance(self):
         config = CONFIG.load_all()
+        config["process"]["sensors"] = {}
         config["process"]["piezo_balance"]["ppr"] = 1
         window = MainWindow(config, PROJECT_DIR)
         try:
@@ -235,6 +237,7 @@ class PiezoBalanceUiTest(unittest.TestCase):
 
     def test_bad_optical_quality_keeps_preview_plot_but_not_valid_values(self):
         config = CONFIG.load_all()
+        config["process"]["sensors"] = {}
         window = MainWindow(config, PROJECT_DIR)
         try:
             axis = np.linspace(0, .05, 200)
@@ -460,8 +463,41 @@ class PiezoBalanceUiTest(unittest.TestCase):
                 page.close()
 
     def test_trial_to_model_to_production_correction(self):
+        self._check_trial_to_model_to_production_correction({})
+
+    def test_a1001_trial_to_model_to_production_correction(self):
+        sensor = dict(sensor_type="accelerometer", input_source=LABJACK_IEPE,
+                      model="PCB 352B + A1001", sensitivity_mv_per_g=1000, display_unit="g")
+        self._check_trial_to_model_to_production_correction({"left": sensor, "right": sensor})
+
+    def test_a1001_preset_can_be_saved_and_uses_nominal_accelerometer_sensitivity(self):
         config = CONFIG.load_all()
-        config["process"]["sensors"] = {}
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / "config"
+            folder.mkdir()
+            (folder / "process.json").write_text(json.dumps(config["process"]), encoding="utf-8")
+            window = MainWindow(config, root)
+            try:
+                page = window.settings_page
+                page._select_352b_both()
+                page.sensor_controls["left"]["sensitivity"].setValue(984)
+                page._save_sensor_settings()
+                saved = ConfigService(folder).load("process")["sensors"]
+                self.assertEqual(saved["left"]["input_source"], LABJACK_IEPE)
+                self.assertEqual(saved["left"]["sensitivity_mv_per_g"], 984)
+                self.assertEqual(saved["right"]["sensitivity_mv_per_g"], 1000)
+                self.assertIn("外置 IEPE", window.ui.laserSectionLabel.text())
+                self.assertEqual(window.force_b_card.unit_label.text(), "g")
+                page.set_sensor_profiles(window.sensor_profiles)
+                self.assertEqual(page.sensor_controls["left"]["sensitivity"].value(), 984)
+            finally:
+                window.close()
+                self.app.processEvents()
+
+    def _check_trial_to_model_to_production_correction(self, sensors):
+        config = CONFIG.load_all()
+        config["process"]["sensors"] = sensors
         config["process"]["piezo_balance"]["analysis_mode"] = "search"
         config["process"]["piezo_balance"]["ppr"] = 1
         window = MainWindow(config, PROJECT_DIR)

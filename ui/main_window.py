@@ -509,17 +509,19 @@ class MainWindow(QMainWindow):
             )
         else:
             prefix = "左右振动传感器实时测量"
-        accelerometers = sum(
-            profile.sensor_type == "accelerometer" for profile in active
-        )
-        if not accelerometers:
-            source = "AIN0 / AIN3 + FIO3 转子光电"
+        ni_count = sum(profile.uses_ni for profile in active)
+        if not ni_count:
+            source = (
+                "外置 IEPE → LabJack AIN0/AIN3 + FIO3"
+                if any(profile.uses_external_iepe for profile in active) else
+                "AIN0/AIN3 + FIO3 转子光电"
+            )
             suffix = "（同流同步）" if enabled else ""
-        elif accelerometers == len(active):
+        elif ni_count == len(active):
             source = "NI-9234 加速度 + LabJack FIO3 转速"
-            suffix = "（NI 双路同步；转子角异步）" if enabled else ""
+            suffix = "（转子角异步）" if enabled else ""
         else:
-            source = "NI-9234 加速度 + LabJack 压电/FIO3"
+            source = "NI-9234 加速度 + LabJack 振动/FIO3"
             suffix = "（跨设备相位禁用）" if enabled else ""
         return "%s · %s%s" % (prefix, source, suffix)
 
@@ -536,7 +538,7 @@ class MainWindow(QMainWindow):
                 "NI-9234/%s" % self.device_config.get("ni9234", {}).get(
                     "%s_channel" % side, "ai0" if side == "left" else "ai1"
                 )
-                if profile.sensor_type == "accelerometer" else
+                if profile.uses_ni else
                 channels["piezo_left" if side == "left" else "piezo_right"]
             )
             wave, fft, card = panels[side]
@@ -577,6 +579,7 @@ class MainWindow(QMainWindow):
         self._product_model_changed()
         self._update_laser_units()
         self._reset_laser_display_buffer()
+        self.latest_piezo = None
         self.latest_analysis = None
         self.latest_one_x_result = None
         self.sensor_settings_requested.emit(serialized)
@@ -963,14 +966,8 @@ class MainWindow(QMainWindow):
         self.ui.productIdEdit.setEnabled(False)
         self.ui.measurementTemplateComboBox.setEnabled(False)
         self.ui.workflowStatusLabel.setText("正在连接设备…")
-        active_accelerometer = spectrum_mode and any(
-            profile.enabled and profile.sensor_type == "accelerometer"
-            for profile in self.sensor_profiles.values()
-        )
         acquisition_label = (
-            "NI-9234 IEPE + LabJack FIO3 转速"
-            if active_accelerometer else
-            ("AIN0/AIN3 振动传感器" if spectrum_mode else "兼容通道")
+            self._sensor_section_title(False) if spectrum_mode else "兼容通道"
         )
         self.statusBar().showMessage(
             "正在连接 %s | %s / %.1f kScan/s"
@@ -1044,8 +1041,8 @@ class MainWindow(QMainWindow):
         ):
             return
         self.ui.spectrumRecordButton.setEnabled(False)
-        has_accelerometer = any(
-            profile.enabled and profile.sensor_type == "accelerometer"
+        has_ni = any(
+            profile.uses_ni
             for profile in self.sensor_profiles.values()
         )
         self.record_start_requested.emit({
@@ -1059,7 +1056,7 @@ class MainWindow(QMainWindow):
             "raw_unit": "V",
             "phase_reference": (
                 "asynchronous_labjack_fio3_falling_edge"
-                if has_accelerometer else
+                if has_ni else
                 "sample_aligned_fio3_falling_edge"
             ),
         })
@@ -1751,7 +1748,7 @@ class MainWindow(QMainWindow):
         self.ui.laserDeviceLabel.setText(
             "%s | %.1f kScan/s%s"
             % (
-                "AIN0/AIN3 振动传感器 + %s" % self._fio3_label()
+                self._sensor_section_title(True)
                 if self.spectrum_enabled
                 else "FIO0/FIO1/FIO2/AIN0/AIN3 + %s" % self._fio3_label("balancing"),
                 scan_rate / 1000.0,
@@ -2106,16 +2103,13 @@ class MainWindow(QMainWindow):
         self.ui.workflowStatusLabel.setText("设备异常 · 请查看错误详情")
         self.ui.balancingDeviceLabel.setText("采集设备  ● 连接失败")
         self.ui.balancingDeviceLabel.setStyleSheet("color:#d5122d;font-weight:700")
-        QMessageBox.critical(
-            self,
-            "采集设备启动失败",
-            message +
-            "\n\n如果当前选择了 IEPE 加速度传感器，请依次检查："
-            "\n1. Windows 已安装 NI-DAQmx，NI MAX 能看到 cDAQ-9174 和 NI-9234；"
-            "\n2. NI MAX 中 NI-9234 自检通过，通道没有被其他软件占用；"
-            "\n3. 运行本程序的 Python 环境已安装 nidaqmx；"
-            "\n4. 加速度传感器接在 NI-9234 对应 ai 通道，而不是压电放大板。",
-        )
+        if any(profile.uses_ni for profile in self.sensor_profiles.values()):
+            hint = ("请检查 NI-DAQmx、NI MAX 中的 NI-9234 通道和当前 Python 环境的 nidaqmx，"
+                    "以及 LabJack T7 USB 连接。A1001 接 T7 时应选「A1001 → LabJack T7」。")
+        else:
+            hint = ("请检查 LabJack T7 的 USB、供电及 LJM 驱动，"
+                    "并关闭已占用采集卡的程序。A1001 接 T7 不需要安装 NI-DAQmx。")
+        QMessageBox.critical(self, "采集设备启动失败", "%s\n\n%s" % (message, hint))
 
     def closeEvent(self, event: object) -> None:
         self.indexer.shutdown()

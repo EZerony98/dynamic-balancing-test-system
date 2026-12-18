@@ -30,8 +30,8 @@ def capture_setup(
     device: dict, sensors: Mapping[str, SensorProfile], settings: PiezoSettings,
     serial: str, scan_rate: float,
 ) -> dict:
-    if any(sensors[side].sensor_type != "piezo" for side in SIDES):
-        raise ValueError("双面校正需要 LabJack 双压电与 FIO3 同步采样")
+    if any(not sensors[side].enabled or sensors[side].uses_ni for side in SIDES):
+        raise ValueError("双面校正要求左右振动（压电或外置 IEPE）与 FIO3 同时接入同一台 LabJack T7")
     if settings.analysis_mode != "search" or settings.ppr != 1:
         raise ValueError("请选择候选 1X 模式，并确认光电每转一次（PPR=1）")
     if str(device.get("optical_edge", "falling")).lower() != "falling":
@@ -58,7 +58,15 @@ def capture_setup(
         "reference_delay_us": settings.reference_channel_delay_us,
         # Display units/offsets do not change the underlying phasors.
         "sensors": {
-            side: {"model": sensors[side].model, "polarity": sensors[side].polarity}
+            side: {
+                "model": sensors[side].model,
+                "polarity": sensors[side].polarity,
+                # Keep the old piezo signature byte-for-byte compatible.
+                **({
+                    "input_source": sensors[side].input_source,
+                    "sensitivity_mv_per_g": sensors[side].sensitivity_mv_per_g,
+                } if sensors[side].uses_external_iepe else {}),
+            }
             for side in SIDES
         },
     }

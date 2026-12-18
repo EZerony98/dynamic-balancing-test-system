@@ -107,10 +107,6 @@ class PiezoRecordService:
                 include_recording_streams=True,
             )
             metadata = dict(metadata)
-            has_accelerometer = any(
-                profile.sensor_type == "accelerometer"
-                for profile in self._profiles.values() if profile.enabled
-            )
             source = (
                 "configurable_vibration_sensor_left_right"
                 if metadata.get("sensors") else "amplified_piezo_left_right"
@@ -132,7 +128,9 @@ class PiezoRecordService:
                             raw_voltage_preserved=True,
                             physical_force_calibrated=False,
                             shaft_reference_streamed=True,
-                            shaft_angle_synchronous=not has_accelerometer,
+                            shaft_angle_synchronous=not any(
+                                profile.uses_ni for profile in self._profiles.values()
+                            ),
                             shaft_angle_calibrated=False,
                             dual_plane_calibrated=False,
                             requested_duration_seconds=self._duration_seconds,
@@ -159,6 +157,12 @@ class PiezoRecordService:
             return False
         if self._capture_scan_rate is None:
             self._capture_scan_rate = float(chunk.scan_rate)
+            self._metadata.update(
+                acquisition_backend=chunk.acquisition_backend,
+                channels_synchronized=chunk.channels_synchronized,
+                reference_synchronized=chunk.reference_synchronized,
+                shaft_angle_synchronous=chunk.reference_synchronized,
+            )
             self._target_samples = max(
                 1, int(round(self._capture_scan_rate * self._duration_seconds))
             )

@@ -3,6 +3,7 @@
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -12,6 +13,7 @@ from drivers.vibration_source import (
     _select_ni9234_module,
 )
 from models.data import AcquisitionChunk, PiezoChunk
+from models.sensors import LABJACK_IEPE
 
 
 class _FakeNiTask:
@@ -28,6 +30,13 @@ class _FakeDualNiTask:
 
 
 class _FakeLabJack:
+    def __init__(self):
+        self.config = {}
+        self.scan_rate = 4000.0
+
+    def open(self, mode):
+        return {"mode": mode, "serial": "T7-FIXTURE"}
+
     def read(self):
         return AcquisitionChunk(
             piezo=PiezoChunk(
@@ -74,6 +83,25 @@ class VibrationSourceTest(unittest.TestCase):
                 "cDAQ1Mod1", [("USB6001", "USB-6001")]
             )
 
+    def test_a1001_uses_only_t7_and_preserves_sensor_and_reference_samples(self):
+        profile = dict(sensor_type="accelerometer", input_source=LABJACK_IEPE,
+                       model="PCB 352B + A1001", sensitivity_mv_per_g=1000, display_unit="g")
+        source = VibrationAcquisitionSource(self.device, {"left": profile, "right": profile})
+        source.labjack = _FakeLabJack()
+        source.labjack.config["piezo_scan_rate"] = 25600  # previous NI session
+        with patch.object(source, "_open_ni") as ni_open:
+            info = source.open("piezo")
+        ni_open.assert_not_called()
+        self.assertIn("外置 IEPE", info["name"])
+        self.assertEqual(self.device["piezo_scan_rate"], source.labjack.config["piezo_scan_rate"])
+        chunk = source.read().piezo
+        self.assertEqual(chunk.acquisition_backend, "labjack+external_iepe")
+        self.assertTrue(chunk.reference_synchronized)
+        self.assertTrue(chunk.channels_synchronized)
+        np.testing.assert_array_equal(chunk.channels["right"], [.1, .2, .3, .4])
+        np.testing.assert_array_equal(chunk.reference_state, [1, 1, 0, 0])
+        self.assertEqual(source.sensor_profiles["right"].convert_amplitude(.4), .4)
+
     def test_one_iepe_side_uses_ni_values_and_disables_cross_device_phase(self):
         profiles = {
             "left": {
@@ -94,6 +122,7 @@ class VibrationSourceTest(unittest.TestCase):
         source = VibrationAcquisitionSource(self.device, profiles)
         source.labjack = _FakeLabJack()
         source.task = _FakeNiTask()
+        self.assertEqual(source._ni_input_sides(), ["left"])
         source._ni_sides = ["left"]
         source.scans_per_read = 4
         source.scan_rate = 4_000.0

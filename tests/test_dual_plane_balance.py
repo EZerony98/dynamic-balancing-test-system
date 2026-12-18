@@ -8,7 +8,7 @@ import numpy as np
 
 from models.dual_plane_balance import SynchronousResponse
 from models.piezo_balance import Piezo1XResult, PiezoSettings, PiezoSideResult
-from models.sensors import sensor_profiles_from_config
+from models.sensors import LABJACK_IEPE, sensor_profiles_from_config
 from services.dual_plane_balance import (
     METHOD, SCHEMA_VERSION, build_calibration, calibration_metadata, capture_setup,
     correction_angle, load_calibration, solve_correction, synchronous_response,
@@ -296,14 +296,38 @@ class DualPlaneCorrectionTest(unittest.TestCase):
 
     def test_setup_disallows_ni_and_multi_pulse_angles(self):
         settings = PiezoSettings()
-        with self.assertRaisesRegex(ValueError, "双压电"):
-            capture_setup(
-                {"channels": {}},
-                sensor_profiles_from_config({"right": {"sensor_type": "disabled"}}),
-                settings, "T7", 30000,
-            )
+        for invalid_right in (
+            {"sensor_type": "disabled"},
+            {"sensor_type": "accelerometer", "sensitivity_mv_per_g": 10},
+        ):
+            with self.assertRaisesRegex(ValueError, "同一台 LabJack T7"):
+                capture_setup(
+                    {"channels": {}},
+                    sensor_profiles_from_config({"right": invalid_right}),
+                    settings, "T7", 30000,
+                )
         with self.assertRaisesRegex(ValueError, "PPR=1"):
             capture_setup(
                 {"channels": {}}, sensor_profiles_from_config(), replace(settings, ppr=4),
                 "T7", 30000,
             )
+
+    def test_a1001_setup_does_not_reuse_piezo_or_changed_sensitivity_calibration(self):
+        profile = dict(sensor_type="accelerometer", input_source=LABJACK_IEPE,
+                       model="PCB 352B + A1001", sensitivity_mv_per_g=1000)
+        settings = PiezoSettings()
+        device = {"channels": {}}
+        setup = capture_setup(device, sensor_profiles_from_config(
+            {"left": profile, "right": profile}), settings, "T7-FIXTURE", 30000)
+        self.assertNotEqual(setup, self.setup)
+        records = {stage: dict(record, setup=setup) for stage, record in self.records.items()}
+        calibration = build_calibration(records, (10, 10), "cw")
+        reading = SynchronousResponse(9000, tuple(-self.matrix @ [.25, .5]), (.0001, .0001))
+        self.assertAlmostEqual(solve_correction(calibration, reading, setup).left.mass_mg, 25)
+        updated = capture_setup(device, sensor_profiles_from_config({
+            "left": dict(profile, sensitivity_mv_per_g=1015),
+            "right": profile,
+        }), settings, "T7-FIXTURE", 30000)
+        for mismatch in (self.setup, updated):
+            with self.assertRaisesRegex(ValueError, "与标定不一致"):
+                solve_correction(calibration, reading, mismatch)

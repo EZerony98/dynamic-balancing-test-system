@@ -44,6 +44,9 @@ from models.dual_plane_balance import (
 )
 from models.piezo_balance import Piezo1XResult, PiezoSettings
 from models.sensors import (
+    LABJACK_IEPE,
+    PCB_352B_A1001,
+    PCB_352B_SENSITIVITY_MV_PER_G,
     SensorProfile,
     sensor_profiles_from_config,
     sensor_profiles_to_dict,
@@ -1233,8 +1236,8 @@ class SystemSettingsPage(QWidget):
             "DIO-EF 诊断，原始 ÷ %s" % device.get("optical_frequency_divisor", 1)
             if device.get("poll_hardware_pulses_in_piezo", False) else "同流下降沿，不使用 EF 除数"
         )
-        for label, value in (("采集设备", "LabJack T7；选择加速度时自动增加 NI-9234"), ("左振动输入", channels["piezo_left"]),
-                             ("右振动输入", channels["piezo_right"]), ("转子光电", channels["motor_hall"]),
+        for label, value in (("采集设备", "LabJack T7；仅选择 NI-9234 输入时启用 NI"), ("T7 左振动输入", channels["piezo_left"]),
+                             ("T7 右振动输入", channels["piezo_right"]), ("转子光电", channels["motor_hall"]),
                              ("同步扫描率", "%.1f kScan/s" % (float(device["piezo_scan_rate"]) / 1000.0)),
                              ("光电测频来源", optical_speed_label),
                              ("NI 模块", ni.get("module", "cDAQ1Mod1")),
@@ -1246,9 +1249,9 @@ class SystemSettingsPage(QWidget):
         sensors = QWidget()
         sensors_layout = QVBoxLayout(sensors)
         sensor_note = QLabel(
-            "左右两侧可独立选择传感器。加速度传感器未填灵敏度时仍以原始 mV 显示；"
-            "选择压电陶瓷时只使用 LabJack；选择加速度传感器时自动启用 NI-9234，"
-            "LabJack 仍读取 FIO3 转速。PCB 353B15 标称 10 mV/g，最终以校准证书为准。"
+            "左右输入可以独立设置。352B 接 A1001，调理器电压输出直接接 T7，"
+            "光电仍接 FIO3；不经过原压电放大板。352B 在 ×1 时标称 1000 mV/g，"
+            "有校准证书可分别填写。换传感器或调理增益后需重新试重。"
         )
         sensor_note.setObjectName("PageHint")
         sensor_note.setWordWrap(True)
@@ -1264,6 +1267,7 @@ class SystemSettingsPage(QWidget):
             sensor_type = QComboBox()
             sensor_type.addItem("压电陶瓷（经放大板）", "piezo")
             sensor_type.addItem("IEPE 加速度传感器（NI-9234）", "accelerometer")
+            sensor_type.addItem("IEPE 加速度（A1001 → LabJack T7）", LABJACK_IEPE)
             sensor_type.addItem("未安装 / 不参与分析", "disabled")
             model = QComboBox()
             model.setEditable(True)
@@ -1272,7 +1276,8 @@ class SystemSettingsPage(QWidget):
             sensitivity.setRange(0.0, 1000000.0)
             sensitivity.setDecimals(6)
             sensitivity.setSuffix(" mV/g")
-            sensitivity.setSpecialValueText("未标定（保留 mV）")
+            sensitivity.setSpecialValueText("请输入灵敏度")
+            sensitivity.setToolTip("外置 IEPE：输入调理后到达 T7 的每 g 毫伏数。×1 时使用传感器证书值。")
             display_unit = QComboBox()
             for unit in ("mV", "g", "m/s²"):
                 display_unit.addItem(unit, unit)
@@ -1292,7 +1297,7 @@ class SystemSettingsPage(QWidget):
                 "polarity": polarity,
             }
             sensor_type.currentIndexChanged.connect(
-                lambda _index, selected=side: self._sensor_type_changed(selected)
+                lambda _index, selected=side: self._sensor_type_changed(selected, reset=True)
             )
             groups.addWidget(group, 1)
         sensors_layout.addLayout(groups)
@@ -1300,8 +1305,11 @@ class SystemSettingsPage(QWidget):
         save_sensors = QPushButton("保存并应用传感器设置")
         save_sensors.setObjectName("Primary")
         save_sensors.clicked.connect(self._save_sensor_settings)
+        use_352b = QPushButton("两侧选用 352B + A1001")
+        use_352b.clicked.connect(self._select_352b_both)
         self.sensor_status = QLabel()
         self.sensor_status.setObjectName("PageHint")
+        action.addWidget(use_352b)
         action.addWidget(save_sensors)
         action.addWidget(self.sensor_status, 1)
         sensors_layout.addLayout(action)
@@ -1378,16 +1386,23 @@ class SystemSettingsPage(QWidget):
             values[key] = field.value() / 100
         self.balance_limits_changed.emit(BalanceLimits.from_dict(values))
 
-    def _sensor_type_changed(self, side: str) -> None:
+    def _select_352b_both(self) -> None:
+        for controls in self.sensor_controls.values():
+            selector = controls["type"]
+            selector.setCurrentIndex(selector.findData(LABJACK_IEPE))
+        self.sensor_status.setText("确认两侧灵敏度后，点击保存并应用。")
+
+    def _sensor_type_changed(self, side: str, *, reset: bool = False) -> None:
         controls = self.sensor_controls[side]
         sensor_type = str(controls["type"].currentData())
-        current_model = controls["model"].currentText().strip()
+        current_model = "" if reset else controls["model"].currentText().strip()
         presets = {
             "piezo": ["压电陶瓷 + 现有放大板"],
             "accelerometer": [
                 "PCB 353B15（IEPE，NI-9234）",
                 "通用 IEPE 加速度传感器（NI-9234）",
             ],
+            LABJACK_IEPE: [PCB_352B_A1001, "通用 IEPE + 外置调理器"],
             "disabled": [],
         }[sensor_type]
         controls["model"].blockSignals(True)
@@ -1399,28 +1414,33 @@ class SystemSettingsPage(QWidget):
             current_model or (presets[0] if presets else "")
         )
         controls["model"].blockSignals(False)
-        accelerometer = sensor_type == "accelerometer"
+        accelerometer = sensor_type in ("accelerometer", LABJACK_IEPE)
         enabled = sensor_type != "disabled"
         controls["model"].setEnabled(enabled)
         controls["sensitivity"].setEnabled(accelerometer)
         controls["unit"].setEnabled(accelerometer)
         controls["polarity"].setEnabled(enabled)
-        if accelerometer and controls["sensitivity"].value() <= 0:
-            controls["sensitivity"].setValue(10.0)
+        if accelerometer and reset:
+            controls["sensitivity"].setValue(
+                PCB_352B_SENSITIVITY_MV_PER_G if sensor_type == LABJACK_IEPE else 10.0
+            )
             controls["unit"].setCurrentIndex(controls["unit"].findData("g"))
-        if sensor_type == "piezo":
-            controls["unit"].setCurrentIndex(controls["unit"].findData("mV"))
-        elif sensor_type == "disabled":
+        if not accelerometer:
             controls["sensitivity"].setValue(0.0)
             controls["unit"].setCurrentIndex(controls["unit"].findData("mV"))
+        if reset:
+            controls["polarity"].setCurrentIndex(controls["polarity"].findData(1))
 
     def set_sensor_profiles(self, profiles: Dict[str, SensorProfile]) -> None:
         self.sensor_profiles = profiles
         for side, profile in profiles.items():
             controls = self.sensor_controls[side]
-            controls["type"].setCurrentIndex(
-                controls["type"].findData(profile.sensor_type)
-            )
+            selector = controls["type"]
+            old_blocked = selector.blockSignals(True)
+            selector.setCurrentIndex(selector.findData(
+                LABJACK_IEPE if profile.uses_external_iepe else profile.sensor_type
+            ))
+            selector.blockSignals(old_blocked)
             controls["model"].setCurrentText(profile.model)
             controls["sensitivity"].setValue(profile.sensitivity_mv_per_g)
             controls["unit"].setCurrentIndex(
@@ -1436,8 +1456,10 @@ class SystemSettingsPage(QWidget):
         try:
             for side, controls in self.sensor_controls.items():
                 controls["sensitivity"].interpretText()
+                mode = str(controls["type"].currentData())
                 profile = SensorProfile(
-                    sensor_type=str(controls["type"].currentData()),
+                    sensor_type="accelerometer" if mode == LABJACK_IEPE else mode,
+                    input_source=LABJACK_IEPE if mode == LABJACK_IEPE else "",
                     model=controls["model"].currentText().strip(),
                     sensitivity_mv_per_g=float(controls["sensitivity"].value()),
                     display_unit=str(controls["unit"].currentData()),
@@ -1452,7 +1474,9 @@ class SystemSettingsPage(QWidget):
         self.sensor_profiles = profiles
         self.sensor_settings_changed.emit(sensor_profiles_to_dict(profiles))
         active = [
-            ("左" if side == "left" else "右") + "=" + profile.type_label
+            ("左" if side == "left" else "右") + "=" + (
+                "外置 IEPE → T7" if profile.uses_external_iepe else profile.type_label
+            )
             for side, profile in profiles.items() if profile.enabled
         ]
         self.sensor_status.setText("已应用：" + "，".join(active))
