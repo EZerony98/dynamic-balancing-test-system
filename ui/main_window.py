@@ -991,7 +991,7 @@ class MainWindow(QMainWindow):
             self.dual_plane_page.set_correction_result(
                 current,
                 (
-                    "停止采集 · 保留本次弱信号估算%s，仅供查看" % summary
+                    "停止采集 · 保留本次%s%s，仅供查看" % (current.preview_label, summary)
                     if current.preview_only else "停止采集 · 保留本次试测建议" + summary
                 ),
                 held=True,
@@ -1578,11 +1578,12 @@ class MainWindow(QMainWindow):
         if self.balance_panel.settings.analysis_mode == "search":
             self._display_one_x(result)
         page = self.dual_plane_page
-        if not self._trial_acquisition and page.correction_preview:
-            self.ui.workflowStatusLabel.setText("弱信号估算 · 不用于 QC 或去重定位")
-        elif not self._trial_acquisition and page.calibration is not None and page.correction_result is None:
+        correction = page.correction_result
+        if not self._trial_acquisition and correction is not None and correction.preview_only:
+            self.ui.workflowStatusLabel.setText("%s · 不用于 QC 或去重定位" % correction.preview_label)
+        elif not self._trial_acquisition and page.calibration is not None and correction is None:
             self.ui.workflowStatusLabel.setText("本窗无校正估算 · 见下方原因")
-        elif page.correction_result is not None and page.correction_result.outside_trial_range:
+        elif correction is not None and correction.outside_trial_range:
             self.ui.workflowStatusLabel.setText("试重范围外推 · 请复核")
         elif result.preview_only:
             self.ui.workflowStatusLabel.setText("候选峰预览 · 等待转速质量通过")
@@ -1604,14 +1605,14 @@ class MainWindow(QMainWindow):
                 page.calibration, reading, self._correction_setup, speed_tolerance=tolerance, for_display=True,
             )
         except ValueError as exc:
-            # A genuinely invalid measurement is not the same as low SNR.
+            # A genuinely invalid measurement cannot produce even an estimate.
             self._window_timer.stop()
             page.set_correction_result(None, str(exc))
         else:
             self._window_timer.start(timeout_ms)
             page.set_correction_result(
                 correction,
-                "本窗弱信号估算 · %.0f RPM · 仅供查看（悬停看信噪比）" % correction.rpm
+                "本窗%s · %.0f RPM · 仅供查看（悬停看原因）" % (correction.preview_label, correction.rpm)
                 if correction.preview_only else
                 "试测建议 · %.0f RPM · 确认转向/零位，校正后须复测" % correction.rpm,
             )
@@ -1807,15 +1808,16 @@ class MainWindow(QMainWindow):
                 self.ui.workflowStatusLabel.setText("采集失败 · 请查看错误提示")
                 self.statusBar().showMessage(self._last_acquisition_error)
             else:
-                weak = not was_trial and self.dual_plane_page.correction_preview
+                correction = self.dual_plane_page.correction_result
+                preview = correction.preview_label if correction is not None and not was_trial else ""
                 self.ui.workflowStatusLabel.setText(
-                    "已停止 · 弱信号估算" if weak else
+                    "已停止 · %s" % preview if preview else
                     "已停止 · 可查看去重定位" if self.indexing_page.job else "已停止 · 可开始下一次测量"
                 )
                 self.statusBar().showMessage(
                     save_error or (
                         "测量已停止 · 本次去重结果已保存" if job else
-                        "测量已停止 · 仅保留弱信号估算，未交接去重" if weak else "LabJack T7 | 已停止采集"
+                        "测量已停止 · 仅保留%s，未交接去重" % preview if preview else "LabJack T7 | 已停止采集"
                     )
                 )
 

@@ -154,12 +154,38 @@ class DualPlaneCorrectionTest(unittest.TestCase):
         reading = SynchronousResponse(9000, tuple(-self.matrix @ [0.5, 0.3]), (.0001, .0001))
         with self.assertRaisesRegex(ValueError, "与标定不一致"):
             solve_correction(calibration, reading, dict(self.setup, serial="OTHER"))
-        self.assertEqual(solve_correction(calibration, replace(reading, rpm=9450), self.setup).rpm, 9450)
+        boundary = solve_correction(calibration, replace(reading, rpm=9450), self.setup, for_display=True)
+        self.assertEqual(boundary.rpm, 9450)
+        self.assertFalse(boundary.preview_only)
         with self.assertRaisesRegex(ValueError, "不在标定转速.*±5%"):
             solve_correction(calibration, replace(reading, rpm=8303), self.setup)
-        self.assertEqual(
-            solve_correction(calibration, replace(reading, rpm=8303), self.setup, speed_tolerance=.15).rpm, 8303,
+        within = solve_correction(
+            calibration, replace(reading, rpm=8303), self.setup, speed_tolerance=.15, for_display=True,
         )
+        self.assertEqual(within.rpm, 8303)
+        self.assertFalse(within.preview_only)
+
+    def test_speed_mismatch_displays_both_planes_but_cannot_be_used_for_positioning(self):
+        target = np.array([.45, .62]) * np.exp(1j * np.deg2rad([35, 235]))
+        for normalized in (False, True):
+            calibration = build_calibration(self.records, (0, 40), "cw", speed_normalized=normalized)
+            for rpm in (8303, 11700):
+                with self.subTest(rpm=rpm, normalized=normalized):
+                    scale = (rpm / calibration.reference_rpm) ** 2 if normalized else 1.0
+                    reading = SynchronousResponse(rpm, tuple((-self.matrix @ target) * scale), (.0001, .0001))
+                    with self.assertRaisesRegex(ValueError, "不在标定转速"):
+                        solve_correction(calibration, reading, self.setup)
+                    result = solve_correction(calibration, reading, self.setup, for_display=True)
+                    self.assertTrue(result.preview_only)
+                    self.assertEqual(result.preview_label, "转速超差估算")
+                    self.assertIn("%d RPM 不在标定转速 9000 RPM" % rpm, result.speed_reason)
+                    self.assertAlmostEqual(result.left.mass_mg, 45)
+                    self.assertAlmostEqual(result.right.mass_mg, 15.5)
+                    for plane, angle in ((result.left, 215), (result.right, 55)):
+                        self.assertIsNone(correction_angle(plane, "cw", "cw", True))
+                        self.assertAlmostEqual(correction_angle(plane, "cw", "cw", True, for_display=True), angle)
+                    with self.assertRaisesRegex(ValueError, "转速超差.*不能用于去重定位"):
+                        removal_job("SN", "M1", "cw", result)
 
     def test_extrapolated_correction_keeps_both_masses_and_angles(self):
         calibration = build_calibration(self.records, (0, 0), "cw")
@@ -277,8 +303,11 @@ class DualPlaneCorrectionTest(unittest.TestCase):
             removal_job("SN", "M1", "cw", estimate)
         with self.assertRaisesRegex(ValueError, "同步质量"):
             synchronous_response(replace(result, synchronous_fit_valid=False), settings, for_display=True)
-        with self.assertRaisesRegex(ValueError, "转速"):
-            solve_correction(calibration, replace(reading, rpm=8303), self.setup, for_display=True)
+        both = solve_correction(calibration, replace(reading, rpm=8303), self.setup, for_display=True)
+        self.assertTrue(both.preview_only)
+        self.assertEqual(both.preview_label, "转速超差／弱信号估算")
+        self.assertEqual(both.weak_reason, estimate.weak_reason)
+        self.assertIn("不在标定转速", both.speed_reason)
         with self.assertRaisesRegex(ValueError, "与标定不一致"):
             solve_correction(calibration, reading, {"serial": "OTHER"}, for_display=True)
 

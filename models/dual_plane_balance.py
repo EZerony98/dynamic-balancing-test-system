@@ -81,10 +81,20 @@ class DualPlaneCorrection:
     left: PlaneCorrection
     right: PlaneCorrection
     weak_reason: str = ""
+    speed_reason: str = ""
 
     @property
     def preview_only(self) -> bool:
-        return bool(self.weak_reason)
+        return bool(self.weak_reason or self.speed_reason)
+
+    @property
+    def preview_label(self) -> str:
+        reasons = []
+        if self.speed_reason:
+            reasons.append("转速超差")
+        if self.weak_reason:
+            reasons.append("弱信号")
+        return "／".join(reasons) + "估算" if reasons else ""
 
     @property
     def outside_trial_range(self) -> bool:

@@ -478,9 +478,14 @@ class DualPlaneBalancePage(QWidget):
         if self.calibration is None:
             text = status or "未选已标定型号 · 仅显示振动响应"
         else:
-            text = "%s · 标定 %.0f RPM（生产 ±%g%%） · 从 A 端看，按标定%s转向与同一零位" % (
+            deviation = ""
+            if result is not None and result.speed_reason:
+                deviation = " · 转速偏差 %+.2f%%" % (
+                    100 * (result.rpm / self.calibration.reference_rpm - 1.0)
+                )
+            text = "%s · 标定 %.0f RPM（生产 ±%g%%）%s · 从 A 端看，按标定%s转向与同一零位" % (
                 status or "已载入标定，等待本次测量",
-                self.calibration.reference_rpm, self.speed_tolerance * 100,
+                self.calibration.reference_rpm, self.speed_tolerance * 100, deviation,
                 "顺时针" if self.calibration.rotation == "cw" else "逆时针",
             )
             if self.calibration.speed_normalized:
@@ -495,7 +500,8 @@ class DualPlaneBalancePage(QWidget):
             "background: transparent;" + ("color: %s;" % AMBER if warning else "")
         )
         self.correction_status.setText(text)
-        self.correction_status.setToolTip(result.weak_reason if self.correction_preview else text)
+        reasons = (result.speed_reason, result.weak_reason) if result is not None else ()
+        self.correction_status.setToolTip("\n".join(filter(None, reasons)) or text)
         self._render_planes()
 
     def _recent_angle_swing(self, side: str, readout: str, remove: bool) -> Optional[AngleSwing]:
@@ -529,6 +535,7 @@ class DualPlaneBalancePage(QWidget):
         readout = self.direction.currentData()
         remove = bool(self.correction.currentData())
         action = "去重" if remove else "加重"
+        correction = self.correction_result
         for index, (side, name, widgets, polar, note) in enumerate((
             ("left", "左校正面 A", self.left_result, self.left_polar, self.left_note),
             ("right", "右校正面 B", self.right_result, self.right_polar, self.right_note),
@@ -544,7 +551,7 @@ class DualPlaneBalancePage(QWidget):
                 angle_title.setText("建议%s角（从 A 端看）" % action)
                 polar.title = "%s · %s位置" % (name, action)
                 polar.empty_text = "等待有效校正结果"
-                plane = getattr(self.correction_result, side) if self.correction_result else None
+                plane = getattr(correction, side) if correction else None
                 radius = self.calibration.radius_mm[index]
                 if plane:
                     angle = correction_angle(plane, self.calibration.rotation, readout, remove, for_display=True)
@@ -565,9 +572,10 @@ class DualPlaneBalancePage(QWidget):
                         plane.mass_mg, angle, clockwise=readout == "cw", estimated=estimated,
                         angle_swing=self._recent_angle_swing(side, readout, remove),
                     )
-                    if self.correction_preview:
-                        sync_text = "FIO3 已同步"
-                        quality = " · 弱信号估算，不用于去重定位或 QC"
+                    if correction.preview_only:
+                        if sync_angle is None:
+                            sync_text = "FIO3 已同步"
+                        quality = " · %s，仅供查看" % correction.preview_label
                     else:
                         quality = " · 量很小，角度仅供查看" if tiny_angle else ""
                     if plane.outside_trial_range:
@@ -1340,7 +1348,7 @@ class SystemSettingsPage(QWidget):
         limit_form = QFormLayout()
         self.balance_limit_fields = {}
         for key, title, tooltip in (
-            ("production_speed_tolerance", "生产：相对标定转速", "超出范围时只显示振动数据，不给出去重建议。"),
+            ("production_speed_tolerance", "生产：相对标定转速", "超出范围时角度和质量仍显示为估算，不用于 QC 或去重定位。"),
             ("trial_speed_tolerance", "标定：各步骤相对基线", "用于记录及保存型号；已保存的标定保留当时的阈值。"),
         ):
             field = QDoubleSpinBox()

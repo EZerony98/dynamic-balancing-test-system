@@ -27,7 +27,7 @@ class RemovalJob:
 
 def removal_job(sn: str, model: str, rotation: str, result: DualPlaneCorrection) -> RemovalJob:
     if result.preview_only:
-        raise ValueError("弱信号估算仅供查看，不能用于去重定位")
+        raise ValueError("%s仅供查看，不能用于去重定位" % result.preview_label)
     sn, model = sn.strip(), model.strip()
     if not sn or not model or not isfinite(result.rpm) or result.rpm <= 0 or rotation not in ("cw", "ccw"):
         raise ValueError("定位需要当前工件 SN、已标定型号及转向")

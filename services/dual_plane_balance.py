@@ -271,20 +271,26 @@ def solve_correction(
     calibration: InfluenceCalibration, reading: SynchronousResponse, setup: dict,
     *, speed_tolerance: float = DEFAULT_PRODUCTION_SPEED_TOLERANCE, for_display: bool = False,
 ) -> DualPlaneCorrection:
+    """Allow out-of-band estimates on screen, without issuing positioning angles."""
     validate_speed_tolerance(speed_tolerance)
     if calibration.setup != setup:
         raise ValueError("当前采集卡、传感器或光电参数与标定不一致")
     measured_rpm = _positive(reading.rpm)
+    speed_reason = ""
     if not speed_in_range(measured_rpm, calibration.reference_rpm, speed_tolerance):
-        raise ValueError(speed_range_message(
-            reading.rpm, calibration.reference_rpm, speed_tolerance, "标定"
-        ))
+        speed_reason = speed_range_message(measured_rpm, calibration.reference_rpm, speed_tolerance, "标定")
+        if not for_display:
+            raise ValueError(speed_reason)
     weak_reason = (reading.weak_reason or "当前窗信噪比不足") if reading.weak_sides else ""
     if weak_reason and not for_display:
         raise WeakSynchronousResponse(weak_reason)
+    preview_only = bool(weak_reason or speed_reason)
     # Use the current rotor's complete 1X response. The calibration rotor's
     # baseline is only subtracted when building each influence column.
-    scale = (calibration.reference_rpm / measured_rpm) ** 2 if calibration.speed_normalized else 1.0
+    ratio = calibration.reference_rpm / measured_rpm if calibration.speed_normalized else 1.0
+    scale = ratio * ratio
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("转速平方折算超出数值范围")
     try:
         correction = np.linalg.solve(calibration.coefficients, -np.asarray(reading.voltage) * scale)
     except np.linalg.LinAlgError as exc:
@@ -296,12 +302,12 @@ def solve_correction(
         if not math.isfinite(mass_mg):
             raise ValueError("解算的质量不是有限值")
         estimate = math.degrees(math.atan2(vector.imag, vector.real)) % 360.0 if magnitude > 0 else None
-        angle = estimate if not weak_reason and mass_mg >= MIN_POSITIONABLE_MASS_MG else None
+        angle = estimate if not preview_only and mass_mg >= MIN_POSITIONABLE_MASS_MG else None
         planes.append(PlaneCorrection(
             float(magnitude), float(mass_mg), angle, float(magnitude / calibration.trial_gmm[index]),
             display_angle_along_rotation=estimate,
         ))
-    return DualPlaneCorrection(reading.rpm, *planes, weak_reason=weak_reason)
+    return DualPlaneCorrection(measured_rpm, *planes, weak_reason=weak_reason, speed_reason=speed_reason)
 
 
 def correction_angle(
